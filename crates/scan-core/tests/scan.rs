@@ -4,7 +4,7 @@ mod common;
 
 use common::{module, section};
 use scan_core::limits::{MAX_CUSTOM_SECTIONS, MAX_MODULE_BYTES};
-use scan_core::{KnownBadHashes, RULESET_VERSION, ScanError, scan};
+use scan_core::{KnownBadHashes, RULESET_VERSION, ScanError, parse::parse, scan};
 
 fn codes(bytes: &[u8]) -> Vec<&'static str> {
     scan(bytes, &KnownBadHashes::default())
@@ -303,4 +303,57 @@ fn never_panics_on_byte_mutations() {
         }
     }
     assert!(ok > 0);
+}
+
+/// Inputs shorter than the 8-byte preamble must reach a typed error rather than
+/// a panic or a half-read module. The control matters as much as the rejections:
+/// without a module that does parse, a fixture that never worked in the first
+/// place would make every case below pass for free.
+#[test]
+fn test_truncated_and_invalid_magic() {
+    let valid = module(&[], &["f"], &[SPEC]);
+    assert_eq!(&valid[..8], b"\0asm\x01\0\0\0");
+    assert!(parse(&valid).is_ok(), "the control module must parse");
+
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("0 bytes", vec![]),
+        ("1 byte", b"\0".to_vec()),
+        ("3 bytes of the magic", b"\0as".to_vec()),
+        ("4 bytes, the magic alone", b"\0asm".to_vec()),
+        ("4 bytes, wrong magic", b"wasm".to_vec()),
+        ("7 bytes, preamble cut short", b"\0asm\x01\0\0".to_vec()),
+        ("8 bytes, wrong magic", b"wasm\x01\0\0\0".to_vec()),
+        ("8 bytes, text", b"not wasm".to_vec()),
+    ];
+    for (label, bytes) in cases {
+        assert_eq!(parse(&bytes).err(), Some(ScanError::Invalid), "{label}");
+        assert_eq!(
+            scan(&bytes, &KnownBadHashes::default()).err(),
+            Some(ScanError::Invalid),
+            "{label}",
+        );
+    }
+}
+
+/// Only binary version 1 is a core module. Each case rewrites the version field
+/// of one valid module, so the rejection can only come from the version.
+#[test]
+fn test_unsupported_wasm_version() {
+    let valid = module(&[], &["f"], &[SPEC]);
+    assert!(parse(&valid).is_ok(), "version 1 must parse");
+
+    for version in [0u32, 2, 3, u32::MAX] {
+        let mut bytes = valid.clone();
+        bytes[4..8].copy_from_slice(&version.to_le_bytes());
+        assert_eq!(
+            parse(&bytes).err(),
+            Some(ScanError::Invalid),
+            "version {version:#x}",
+        );
+        assert_eq!(
+            scan(&bytes, &KnownBadHashes::default()).err(),
+            Some(ScanError::Invalid),
+            "version {version:#x} via scan",
+        );
+    }
 }
