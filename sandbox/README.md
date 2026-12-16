@@ -1,7 +1,8 @@
 # Sandbox
 
-`Dockerfile` builds a static musl `sorosentinel-scan` on an empty base. `run.sh`
-runs one scan with:
+`Dockerfile` builds a static musl `sorosentinel-scan` on a pinned Rust builder
+image and copies only the binary into an empty `scratch` stage, which runs as
+the non-root user `65534:65534`. `run.sh` runs one scan with:
 - no network;
 - a read-only root filesystem;
 - all capabilities dropped, and `no-new-privileges`;

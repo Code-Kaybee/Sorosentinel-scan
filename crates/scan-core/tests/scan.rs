@@ -1533,3 +1533,49 @@ fn test_call_indirect_detection() {
         }
     }
 }
+
+/// The seccomp profile is what turns "no network" from a flag into a kernel
+/// refusal: anything not allowlisted fails with EPERM, so the syscalls that
+/// would open a socket, connect out or trace a process must never appear on
+/// the allow list. `execve` stays allowed on purpose: runc loads the filter
+/// and then execs the static scanner binary (see sandbox/README.md).
+#[test]
+fn test_sandbox_seccomp_policy() {
+    let path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sandbox/seccomp.json");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    let profile: serde_json::Value =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path:?} is not valid JSON: {e}"));
+
+    assert_eq!(
+        profile["defaultAction"].as_str(),
+        Some("SCMP_ACT_ERRNO"),
+        "the sandbox profile must deny by default"
+    );
+
+    let groups = profile["syscalls"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{path:?} has no syscalls array"));
+    let mut allowed: Vec<&str> = Vec::new();
+    for group in groups {
+        if group["action"].as_str() != Some("SCMP_ACT_ALLOW") {
+            continue;
+        }
+        let names = group["names"]
+            .as_array()
+            .unwrap_or_else(|| panic!("allow group without names in {path:?}"));
+        for name in names {
+            allowed.push(
+                name.as_str()
+                    .unwrap_or_else(|| panic!("syscall name is not a string in {path:?}")),
+            );
+        }
+    }
+    assert!(!allowed.is_empty(), "the profile allows no syscall at all");
+    for banned in ["socket", "connect", "ptrace"] {
+        assert!(
+            !allowed.contains(&banned),
+            "{banned} must not be allowed by the sandbox seccomp profile"
+        );
+    }
+}
