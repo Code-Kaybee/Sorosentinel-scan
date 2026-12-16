@@ -269,6 +269,118 @@ fn rejects_invalid_function_reference() {
     );
 }
 
+/// Length-prefixed raw bytes, where the bytes are a name the WASM spec requires
+/// to be UTF-8. `common::name` cannot express a name that is not a `&str`.
+fn raw_name(bytes: &[u8], out: &mut Vec<u8>) {
+    common::leb(bytes.len() as u32, out);
+    out.extend_from_slice(bytes);
+}
+
+/// A module carrying one custom section whose name is `name`.
+fn custom_named(name: &[u8]) -> Vec<u8> {
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+    let mut body = Vec::new();
+    raw_name(name, &mut body);
+    section(0, body, &mut m);
+    m
+}
+
+/// A module carrying one host function import under the given raw names.
+fn import_named(module_name: &[u8], field_name: &[u8]) -> Vec<u8> {
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+    section(1, vec![1, 0x60, 0, 0], &mut m);
+    let mut body = vec![1];
+    raw_name(module_name, &mut body);
+    raw_name(field_name, &mut body);
+    body.extend([0x00, 0x00]); // func, type 0
+    section(2, body, &mut m);
+    m
+}
+
+/// A module exporting its only function under the given raw name.
+fn export_named(name: &[u8]) -> Vec<u8> {
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+    section(1, vec![1, 0x60, 0, 0], &mut m);
+    section(3, vec![1, 0], &mut m);
+    let mut body = vec![1];
+    raw_name(name, &mut body);
+    body.extend([0x00, 0x00]); // func, index 0
+    section(7, body, &mut m);
+    section(10, vec![1, 2, 0, 0x0b], &mut m);
+    m
+}
+
+#[test]
+fn test_invalid_utf8_names() {
+    // Each name position is hostile in its own module, so a regression in one case
+    // cannot hide behind another. wasmparser's validator pass is what refuses these
+    // bytes (measured: "malformed UTF-8 encoding"), and it runs before our loop reads
+    // the names, so this pins the contract Intel depends on (scan refuses rather than
+    // mangles) rather than the layer that refuses. A panic fails the test either way,
+    // which is the no-panic half of the requirement.
+    let bad = [0xffu8, 0xfe];
+    for (what, bytes) in [
+        ("custom section", custom_named(&bad)),
+        ("import module", import_named(&bad, b"6")),
+        ("import field", import_named(b"l", &bad)),
+        ("export", export_named(&bad)),
+    ] {
+        assert_eq!(
+            scan(&bytes, &KnownBadHashes::default()),
+            Err(ScanError::Invalid),
+            "{what} name is not UTF-8"
+        );
+    }
+}
+
+#[test]
+fn test_section_length_past_eof() {
+    // A section header claiming more bytes than the file holds must be refused from
+    // the header alone. If any buffer were sized to the claim, a file shorter than
+    // the section it declares could price its own denial of service, so the 10 MB
+    // claim and the 4 GB claim have to be the same failure.
+    let claiming = |declared: u32| -> Vec<u8> {
+        let mut m = b"\0asm\x01\0\0\0".to_vec();
+        m.push(0); // custom section: the declared length is the only thing that lies
+        common::leb(declared, &mut m);
+        m.extend_from_slice(b"tiny");
+        m
+    };
+    for declared in [10_000_000u32, 1_000_000_000, u32::MAX] {
+        assert_eq!(
+            scan(&claiming(declared), &KnownBadHashes::default()),
+            Err(ScanError::Invalid),
+            "declared {declared}"
+        );
+    }
+
+    // The same lie in a known section header, which the validator reads differently.
+    let mut typed = claiming(10_000_000);
+    typed[8] = 1; // type section instead of custom
+    assert_eq!(
+        scan(&typed, &KnownBadHashes::default()),
+        Err(ScanError::Invalid)
+    );
+
+    // The failure is timely: 200 runs here measured 1 us fastest and 22 us slowest on
+    // the debug profile. The bound is the regression guard against a parser that
+    // starts satisfying the declared length instead of refusing it.
+    let bytes = claiming(u32::MAX);
+    scan(&bytes, &KnownBadHashes::default()).ok();
+    let fastest = (0..200)
+        .map(|_| {
+            let start = std::time::Instant::now();
+            scan(&bytes, &KnownBadHashes::default()).ok();
+            start.elapsed()
+        })
+        .min()
+        .unwrap();
+    assert!(
+        fastest < std::time::Duration::from_millis(5),
+        "{fastest:?} for an 18-byte module claiming 4 GB"
+    );
+}
+
 #[test]
 fn caps_custom_section_count() {
     let many: Vec<(&str, &[u8])> = (0..=MAX_CUSTOM_SECTIONS).map(|_| ("x", &b""[..])).collect();
@@ -287,6 +399,88 @@ fn caps_name_length() {
             &KnownBadHashes::default()
         ),
         Err(ScanError::LimitExceeded("name_length"))
+    );
+}
+
+/// A module exporting `count` distinct names that all point at function 0.
+/// `module` gives every export its own body and each body is one parser payload, so
+/// that shape reaches `MAX_PAYLOADS` at 251 exports and can never arrive at the
+/// export cap. Re-exporting one function keeps the payload count at seven, which is
+/// the flooded export table the cap exists for.
+fn module_reexporting(count: usize) -> Vec<u8> {
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+    section(1, vec![1, 0x60, 0, 0], &mut m);
+    section(3, vec![1, 0], &mut m);
+    let mut body = Vec::new();
+    common::leb(count as u32, &mut body);
+    for i in 0..count {
+        raw_name(format!("f{i}").as_bytes(), &mut body);
+        body.extend([0x00, 0x00]); // func, index 0
+    }
+    section(7, body, &mut m);
+    section(10, vec![1, 2, 0, 0x0b], &mut m);
+    m
+}
+
+#[test]
+fn test_import_count_cap() {
+    let max = scan_core::limits::MAX_IMPORTS;
+    // At the cap the module still scans, so the error below is about the count and
+    // not about the module being malformed.
+    assert!(
+        scan(
+            &module(&vec![("l", "6"); max], &[], &[]),
+            &KnownBadHashes::default()
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        scan(
+            &module(&vec![("l", "6"); max + 1], &[], &[]),
+            &KnownBadHashes::default()
+        ),
+        Err(ScanError::LimitExceeded("imports"))
+    );
+
+    // The flooding shape from the issue: tens of thousands of dummy imports. The
+    // scan stops at the cap, so a 300 KB table never reaches indicator evaluation.
+    assert_eq!(
+        scan(
+            &module(&vec![("l", "6"); 50_000], &[], &[]),
+            &KnownBadHashes::default()
+        ),
+        Err(ScanError::LimitExceeded("imports"))
+    );
+}
+
+#[test]
+fn test_export_count_cap() {
+    let max = scan_core::limits::MAX_EXPORTS;
+    assert!(scan(&module_reexporting(max), &KnownBadHashes::default()).is_ok());
+    assert_eq!(
+        scan(&module_reexporting(max + 1), &KnownBadHashes::default()),
+        Err(ScanError::LimitExceeded("exports"))
+    );
+    assert_eq!(
+        scan(&module_reexporting(20_000), &KnownBadHashes::default()),
+        Err(ScanError::LimitExceeded("exports"))
+    );
+
+    // Name length is the other half of the same table: `caps_name_length` covers an
+    // import module name, so this covers the export side.
+    let long = "e".repeat(scan_core::limits::MAX_NAME_BYTES + 1);
+    assert_eq!(
+        scan(&module(&[], &[&long], &[]), &KnownBadHashes::default()),
+        Err(ScanError::LimitExceeded("name_length"))
+    );
+
+    // And the limit that binds first for a realistic flood: one export per defined
+    // function runs out of payloads long before it runs out of export slots.
+    let owned: Vec<String> = (0..max).map(|i| format!("f{i}")).collect();
+    let names: Vec<&str> = owned.iter().map(String::as_str).collect();
+    assert_eq!(
+        scan(&module(&[], &names, &[]), &KnownBadHashes::default()),
+        Err(ScanError::LimitExceeded("sections"))
     );
 }
 
