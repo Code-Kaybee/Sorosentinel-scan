@@ -44,6 +44,9 @@ pub fn parse(bytes: &[u8]) -> Result<Module, ScanError> {
     if bytes.len() > MAX_MODULE_BYTES {
         return Err(ScanError::TooLarge);
     }
+    if is_component(bytes) {
+        return Err(ScanError::NotCoreModule);
+    }
     // TODO(verify): Soroban's exact enabled feature set; default features are a superset.
     Validator::new_with_features(WasmFeatures::default())
         .validate_all(bytes)
@@ -55,11 +58,6 @@ pub fn parse(bytes: &[u8]) -> Result<Module, ScanError> {
             return Err(ScanError::LimitExceeded("sections"));
         }
         match payload.map_err(|_| ScanError::Invalid)? {
-            Payload::Version { encoding, .. } => {
-                if encoding != Encoding::Module {
-                    return Err(ScanError::NotCoreModule);
-                }
-            }
             Payload::ImportSection(reader) => {
                 // into_imports flattens the compact encodings, so no import is skipped.
                 for import in reader.into_imports() {
@@ -116,4 +114,17 @@ fn bounded(s: &str) -> Result<String, ScanError> {
         return Err(ScanError::LimitExceeded("name_length"));
     }
     Ok(s.to_owned())
+}
+
+/// Whether the header names a component rather than a core module. Only the
+/// header is read: validation would reject both shapes the same way, and an
+/// unsupported format is a different answer than corrupt data.
+fn is_component(bytes: &[u8]) -> bool {
+    matches!(
+        Parser::new(0).parse_all(bytes).next(),
+        Some(Ok(Payload::Version {
+            encoding: Encoding::Component,
+            ..
+        }))
+    )
 }

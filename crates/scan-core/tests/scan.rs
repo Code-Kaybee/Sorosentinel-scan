@@ -2,8 +2,13 @@
 
 mod common;
 
-use common::{leb, module, section};
-use scan_core::limits::{MAX_CUSTOM_SECTIONS, MAX_MODULE_BYTES};
+use common::{leb, module, name, section};
+use scan_core::limits::{
+    MAX_CUSTOM_SECTIONS, MAX_ENV_META_BYTES, MAX_ENV_META_SECTIONS, MAX_MODULE_BYTES,
+    MAX_SPEC_BYTES, MAX_SPEC_SECTIONS,
+};
+use scan_core::parse::Module;
+use scan_core::report::NOT_CHECKED;
 use scan_core::{KnownBadHashes, RULESET_VERSION, ScanError, parse::parse, scan};
 use sha2::{Digest, Sha256};
 
@@ -1075,4 +1080,321 @@ fn test_huge_segment_count_no_oom() {
             result.err().map(|e| e.code()),
         );
     }
+}
+
+// ---- #89-#92 memories and tables, start sections, components, spec size caps ----
+
+// ---- #89 memories and tables beyond Soroban's one memory ----
+
+/// One memory or table declaration: a minimum and an optional maximum.
+type Limits = (u32, Option<u32>);
+
+/// A module declaring `memories` memories and `tables` tables. Each limit
+/// carries the flag byte its own encoding needs, so a rejection is about the
+/// shape.
+fn storage(memories: &[Limits], tables: &[Limits]) -> Vec<u8> {
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+    section(1, vec![1, 0x60, 0, 0], &mut m);
+    section(3, vec![1, 0], &mut m);
+    if !tables.is_empty() {
+        let mut b = Vec::new();
+        leb(tables.len() as u32, &mut b);
+        for (min, max) in tables {
+            b.push(0x70); // funcref
+            b.push(u8::from(max.is_some()));
+            leb(*min, &mut b);
+            if let Some(limit) = max {
+                leb(*limit, &mut b);
+            }
+        }
+        section(4, b, &mut m);
+    }
+    if !memories.is_empty() {
+        let mut b = Vec::new();
+        leb(memories.len() as u32, &mut b);
+        for (min, max) in memories {
+            b.push(u8::from(max.is_some()));
+            leb(*min, &mut b);
+            if let Some(limit) = max {
+                leb(*limit, &mut b);
+            }
+        }
+        section(5, b, &mut m);
+    }
+    section(10, vec![1, 3, 0, 0x01, 0x0b], &mut m);
+    m
+}
+
+/// Bytes held for the detectors after the caps in `limits` are applied. This is
+/// the amount a hostile module can make the scanner buffer, whatever it declares.
+fn retained(module: &Module) -> usize {
+    module.spec_bodies.iter().map(Vec::len).sum::<usize>()
+        + module.env_meta_bodies.iter().map(Vec::len).sum::<usize>()
+}
+
+#[test]
+fn test_multi_memory_and_table_wasm() {
+    // The single-memory case is what a Soroban contract looks like, and it is
+    // the reference for what any other storage shape is allowed to report.
+    let base = scan(
+        &storage(&[(1, None)], &[(1, None)]),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    assert_eq!(base.indicators.len(), 1, "only the missing spec claim");
+
+    // Multiple memories and tables are accepted as-is: nothing about them is a
+    // signal, so they must not add or suppress an indicator.
+    let shapes: Vec<(&str, Vec<Limits>, Vec<Limits>)> = vec![
+        (
+            "two of each",
+            vec![(1, None), (1, None)],
+            vec![(1, None), (1, None)],
+        ),
+        (
+            "shared memories with maxima",
+            vec![(1, Some(2)), (1, Some(2))],
+            vec![],
+        ),
+        ("eight of each", vec![(1, None); 8], vec![(1, None); 8]),
+        ("no memory, one table", vec![], vec![(1, None)]),
+        ("table minimum at u32::MAX", vec![], vec![(u32::MAX, None)]),
+    ];
+    for (label, memories, tables) in shapes {
+        let bytes = storage(&memories, &tables);
+        let r = scan(&bytes, &KnownBadHashes::default()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(r.indicators, base.indicators, "{label}");
+        assert_eq!(r.claimed_meta, base.claimed_meta, "{label}");
+        assert_eq!(r.not_checked, NOT_CHECKED.to_vec(), "{label}");
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            serde_json::to_string(&scan(&bytes, &KnownBadHashes::default()).unwrap()).unwrap(),
+            "{label} is deterministic",
+        );
+    }
+
+    // A memory beyond the page ceiling may be rejected, but only as a typed
+    // error with a stable code - never a panic and never a clean report.
+    let oversize = storage(&[(65536, None)], &[]);
+    if let Err(e) = scan(&oversize, &KnownBadHashes::default()) {
+        assert!(
+            [
+                "too_large",
+                "invalid_wasm",
+                "not_core_module",
+                "limit_exceeded"
+            ]
+            .contains(&e.code()),
+            "{}",
+            e.code()
+        );
+    }
+}
+
+// ---- #90 a start section is read, never run ----
+
+/// type + func + export + optional start + the given code section + empty spec.
+fn started(code: &[u8], start: Option<u32>) -> Vec<u8> {
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+    section(1, vec![1, 0x60, 0, 0], &mut m);
+    section(3, vec![1, 0], &mut m);
+    section(7, vec![1, 5, b'h', b'e', b'l', b'l', b'o', 0x00, 0], &mut m);
+    if let Some(index) = start {
+        let mut b = Vec::new();
+        leb(index, &mut b);
+        section(8, b, &mut m);
+    }
+    section(10, code.to_vec(), &mut m);
+    let mut custom = Vec::new();
+    name(SPEC.0, &mut custom);
+    section(0, custom, &mut m);
+    m
+}
+
+/// One exported function whose body traps at once (`unreachable`).
+const TRAPPING_CODE: &[u8] = &[1, 4, 0, 0x00, 0x0f, 0x0b];
+/// One exported function that never returns (`loop { br 0 }`).
+const HANGING_CODE: &[u8] = &[1, 7, 0, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b];
+
+#[test]
+fn test_start_section_static_only() {
+    // A start function runs on instantiation. Both bodies here would end the
+    // process if anything executed them, so reaching a report at all is the
+    // point: the scan is static.
+    for (label, code) in [
+        ("trapping", TRAPPING_CODE),
+        ("non-terminating", HANGING_CODE),
+    ] {
+        let r = scan(&started(code, Some(0)), &KnownBadHashes::default())
+            .unwrap_or_else(|e| panic!("{label} start: {e}"));
+        assert!(r.indicators.is_empty(), "{label} start raised {r:?}");
+        assert!(r.claimed_meta.spec_present);
+        assert_eq!(r.ruleset_version, RULESET_VERSION);
+        assert!(
+            r.not_checked.contains(&"NC-RUNTIME-BEHAVIOR"),
+            "{label} start: runtime behaviour is still declared unchecked"
+        );
+    }
+
+    // Static only means the section changes nothing observable. The two reports
+    // differ in the bytes they hash and nowhere else.
+    let with = scan(&started(TRAPPING_CODE, Some(0)), &KnownBadHashes::default()).unwrap();
+    let without = scan(&started(TRAPPING_CODE, None), &KnownBadHashes::default()).unwrap();
+    assert_eq!(with.indicators, without.indicators);
+    assert_eq!(with.claimed_meta, without.claimed_meta);
+    assert_eq!(with.not_checked, without.not_checked);
+    assert_ne!(with.wasm_sha256, without.wasm_sha256);
+
+    // It is still read, not skipped: a start naming a function the module does
+    // not have is a parse failure, not a silent pass.
+    assert_eq!(
+        scan(&started(TRAPPING_CODE, Some(7)), &KnownBadHashes::default()),
+        Err(ScanError::Invalid),
+    );
+}
+
+// ---- #91 component-model preamble ----
+
+const COMPONENT_PREAMBLE: &[u8] = b"\0asm\x0d\x00\x01\x00";
+
+#[test]
+fn test_component_model_rejected_cleanly() {
+    // A WASI component is a different format, not a damaged module. Intel maps
+    // every error to unanalyzable, so the code has to say "not this format"
+    // rather than borrow the code that means "these bytes are corrupt".
+    let mut typed = COMPONENT_PREAMBLE.to_vec();
+    typed.extend([0x01, 0x04, 0x01, 0x40, 0x00, 0x0b]); // a component type section
+
+    let mut wraps_core = COMPONENT_PREAMBLE.to_vec();
+    let inner = module(&[], &["hello"], &[SPEC]);
+    section(0x00, inner, &mut wraps_core);
+
+    let mut claims_spec = COMPONENT_PREAMBLE.to_vec();
+    let mut custom = Vec::new();
+    name(SPEC.0, &mut custom);
+    section(0, custom, &mut claims_spec);
+
+    let cases: Vec<&[u8]> = vec![COMPONENT_PREAMBLE, &typed, &wraps_core, &claims_spec];
+    for bytes in cases {
+        let err = scan(bytes, &KnownBadHashes::default())
+            .expect_err("a component is never a scannable core module");
+        assert_eq!(err, ScanError::NotCoreModule, "{bytes:?}");
+        assert_eq!(err.code(), "not_core_module");
+        assert_eq!(err.to_string(), "not_core_module");
+    }
+
+    // Embedding a valid Soroban module, or naming the spec section, does not
+    // make a component scannable: no report is produced either way.
+    assert!(parse(&claims_spec).is_err());
+
+    // An unknown header is still corrupt input, distinguishable from a
+    // component. None of these are a supported format we declined to analyse.
+    for bytes in [
+        b"\0asm\x0d\x00\x01\x01".as_slice(), // layer 0x0101 is not defined
+        b"\0asm\x0e\x00\x01\x00".as_slice(), // the next version up, unknown here
+        b"\0asm\x02\0\0\0".as_slice(),       // an unsupported module version
+        b"\0asm".as_slice(),                 // cut short
+        b"".as_slice(),
+        b"not wasm at all".as_slice(),
+    ] {
+        assert_eq!(
+            scan(bytes, &KnownBadHashes::default()),
+            Err(ScanError::Invalid),
+            "{bytes:?}"
+        );
+    }
+
+    // The fix must not over-reject: a bare core module header still scans.
+    assert!(scan(b"\0asm\x01\0\0\0", &KnownBadHashes::default()).is_ok());
+}
+
+// ---- #92 oversized claim sections ----
+
+#[test]
+fn test_custom_section_size_cap() {
+    let bomb = vec![0xA5u8; MAX_SPEC_BYTES + 4096];
+    let bound = MAX_SPEC_SECTIONS * MAX_SPEC_BYTES + MAX_ENV_META_SECTIONS * MAX_ENV_META_BYTES;
+
+    // One oversized spec section, inside the whole-module cap: the section is
+    // the author's claim and stays present, but none of its bytes are buffered
+    // and nothing is decoded from it.
+    let bytes = module(&[], &["f"], &[("contractspecv0", &bomb)]);
+    assert!(
+        bytes.len() < MAX_MODULE_BYTES,
+        "the module cap alone does not stop this",
+    );
+    let r = scan(&bytes, &KnownBadHashes::default()).unwrap();
+    assert!(r.claimed_meta.spec_present);
+    assert!(
+        r.indicators.is_empty(),
+        "no S-NO-SPEC, and nothing invented"
+    );
+    assert_eq!(r.not_checked, NOT_CHECKED.to_vec());
+    let parsed = parse(&bytes).unwrap();
+    assert_eq!(parsed.spec_bodies, vec![Vec::<u8>::new()]);
+    assert_eq!(retained(&parsed), 0);
+
+    // The cap is inclusive, so a real large spec survives intact.
+    let at_cap = vec![0u8; MAX_SPEC_BYTES];
+    let bytes = module(&[], &["f"], &[("contractspecv0", &at_cap)]);
+    assert_eq!(parse(&bytes).unwrap().spec_bodies, vec![at_cap]);
+    // One byte more and it is dropped whole.
+    let over = vec![0u8; MAX_SPEC_BYTES + 1];
+    let bytes = module(&[], &["f"], &[("contractspecv0", &over)]);
+    assert_eq!(parse(&bytes).unwrap().spec_bodies, vec![Vec::<u8>::new()]);
+
+    // A metadata bomb of many oversized sections: still bounded, whatever the
+    // count, and still a valid scan rather than an error.
+    let many: Vec<(&str, &[u8])> = (0..8).map(|_| ("contractspecv0", &bomb[..])).collect();
+    let bytes = module(&[], &["f"], &many);
+    assert!(bytes.len() < MAX_MODULE_BYTES);
+    let parsed = parse(&bytes).unwrap();
+    assert_eq!(parsed.spec_bodies.len(), 8, "presence is per section");
+    assert_eq!(retained(&parsed), 0);
+    assert!(
+        scan(&bytes, &KnownBadHashes::default())
+            .unwrap()
+            .indicators
+            .is_empty()
+    );
+
+    // Both claim sections are capped, and an unreadable claim is an absent one:
+    // a bomb placed before a legible `contractenvmetav0` cancels the claim
+    // rather than letting whichever section happens to parse win.
+    let readable = env_meta(0, 23, 0);
+    let metas: Vec<(&str, &[u8])> = vec![
+        ("contractenvmetav0", &bomb[..]),
+        ("contractenvmetav0", &readable[..]),
+        SPEC,
+    ];
+    let bytes = module(&[], &["f"], &metas);
+    let r = scan(&bytes, &KnownBadHashes::default()).unwrap();
+    let parsed = parse(&bytes).unwrap();
+    assert_eq!(
+        r.claimed_meta.protocol_version, None,
+        "{:?}",
+        parsed.env_meta_bodies
+    );
+    assert!(r.indicators.is_empty());
+    assert_eq!(
+        retained(&parsed),
+        readable.len(),
+        "only the legible claim is buffered, and it is not the one that decides",
+    );
+
+    // Nothing a hostile module declares pushes retained bytes past the cap.
+    let fat: Vec<(&str, &[u8])> = (0..6)
+        .flat_map(|_| {
+            [
+                ("contractspecv0", &bomb[..]),
+                ("contractenvmetav0", &bomb[..]),
+            ]
+        })
+        .collect();
+    let parsed = parse(&module(&[], &["f"], &fat)).unwrap();
+    assert!(
+        retained(&parsed) <= bound,
+        "{} bytes retained, cap is {bound}",
+        retained(&parsed)
+    );
 }
