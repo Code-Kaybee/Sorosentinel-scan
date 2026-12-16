@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{module, section};
+use common::{leb, module, section};
 use scan_core::limits::{MAX_CUSTOM_SECTIONS, MAX_MODULE_BYTES};
 use scan_core::{KnownBadHashes, RULESET_VERSION, ScanError, parse::parse, scan};
 use sha2::{Digest, Sha256};
@@ -838,4 +838,241 @@ fn test_indicator_descriptions_pass_blocklist() {
             "S-UPGRADEABLE",
         ]
     );
+}
+
+// ---- nesting, section ids, and declared counts ----
+
+const BLOCK: u8 = 0x02;
+const LOOP: u8 = 0x03;
+
+/// A module holding exactly one function `() -> ()` whose body is `instrs`, so
+/// a test can vary the instruction sequence and nothing else.
+fn one_function(instrs: &[u8]) -> Vec<u8> {
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+    section(1, vec![1, 0x60, 0, 0], &mut m);
+    section(3, vec![1, 0], &mut m);
+    let mut body = vec![0u8]; // zero local declarations
+    body.extend_from_slice(instrs);
+    body.push(0x0b); // closes the function body itself, on top of the blocks
+    let mut code = Vec::new();
+    leb(1, &mut code);
+    leb(body.len() as u32, &mut code);
+    code.extend(body);
+    section(10, code, &mut m);
+    m
+}
+
+/// `depth` nested `op` blocks, each closed again. `op` is 0x02 (block) or
+/// 0x03 (loop); 0x04 is `if`, which needs a condition and is not nesting.
+fn nest(op: u8, depth: u32) -> Vec<u8> {
+    let d = depth as usize;
+    let mut b = Vec::with_capacity(4 * d);
+    for _ in 0..d {
+        b.extend([op, 0x40]); // 0x40 = empty blocktype
+    }
+    b.extend(std::iter::repeat_n(0x0b, d));
+    b
+}
+
+/// One declared memory, no data sections yet: the base every data case is built
+/// on. Adding the section under test to a base that already has it would fail as
+/// a duplicate rather than as an over-claimed count.
+fn memory_only() -> Vec<u8> {
+    let mut m = module(&[], &[], &[]);
+    section(5, vec![1, 0x00, 0x01], &mut m); // memory 0, min one page
+    m
+}
+
+/// An imported function plus one funcref table: an active element segment needs
+/// both to exist, or it is rejected for reasons unrelated to its count.
+fn table_and_func() -> Vec<u8> {
+    let mut m = module(&[("l", "6")], &[], &[]);
+    section(4, vec![1, 0x70, 0x00, 0x01], &mut m);
+    m
+}
+
+/// One segment's payload: offset `i32.const 0` then a single item. Data carries a
+/// byte, the element carries function index 0.
+const ONE_DATA: &[u8] = &[0x00, 0x41, 0x00, 0x0b, 0x01, b'x'];
+const ONE_ELEM: &[u8] = &[0x00, 0x41, 0x00, 0x0b, 0x01, 0x00];
+
+/// A section body claiming `count` segments and then carrying `entries`.
+fn claimed(count: u32, entries: &[u8]) -> Vec<u8> {
+    let mut b = Vec::new();
+    leb(count, &mut b);
+    b.extend_from_slice(entries);
+    b
+}
+
+/// Deep control nesting is the shape a recursive parser overflows on, so the
+/// assertion is that the call returns at all. The shallower fixture proves the
+/// module really is a valid single function: a fixture that failed to build
+/// would "survive" 2,000 levels by never reaching the parser.
+#[test]
+fn test_deeply_nested_blocks() {
+    let shallow = one_function(&nest(BLOCK, 1));
+    assert!(parse(&shallow).is_ok(), "one nested block must parse");
+
+    for depth in [2_000, 20_000] {
+        let bytes = one_function(&nest(BLOCK, depth));
+        assert_eq!(
+            parse(&bytes).err(),
+            None,
+            "{depth} nested blocks must not overflow",
+        );
+
+        // Surviving the nesting must not turn into a clean bill of health: the
+        // report still names what it did not check.
+        let r = scan(&bytes, &KnownBadHashes::default()).unwrap();
+        assert_eq!(codes(&bytes), ["S-NO-SPEC"]);
+        assert!(!r.not_checked.is_empty());
+    }
+
+    let loops = one_function(&nest(LOOP, 2_000));
+    assert_eq!(parse(&loops).err(), None);
+
+    // The bound that does exist is the module-size cap. A billion blocks is a
+    // 3 MB file, rejected by type before the validator walks it.
+    let unbounded = one_function(&nest(BLOCK, 1_000_000));
+    assert!(unbounded.len() > MAX_MODULE_BYTES);
+    assert_eq!(parse(&unbounded).err(), Some(ScanError::TooLarge));
+}
+
+/// Section ids 0..=12 are the whole core set. The same bytes behind id 0 (a
+/// custom section) and behind an illegal id separate "unknown section" from a
+/// bad fixture, and the legal case proves the parser does not reject everything.
+#[test]
+fn test_unknown_section_id() {
+    let legal = {
+        let mut m = module(&[], &["f"], &[SPEC]);
+        section(0, vec![0x01, b'A'], &mut m);
+        m
+    };
+    assert!(
+        parse(&legal).is_ok(),
+        "id 0 with this body is a custom section",
+    );
+
+    // 13 and 127 encode as u7 ids that no core module defines; 200 and 255
+    // cannot be a u7 id at all.
+    for id in [13u8, 127, 200, 255] {
+        let mut bytes = module(&[], &["f"], &[SPEC]);
+        section(id, vec![0x01, b'A'], &mut bytes);
+        assert_eq!(
+            parse(&bytes).err(),
+            Some(ScanError::Invalid),
+            "section id {id}",
+        );
+        assert_eq!(
+            scan(&bytes, &KnownBadHashes::default()).err(),
+            Some(ScanError::Invalid),
+            "section id {id} via scan",
+        );
+
+        // An empty unknown section is not skipped into a usable report either:
+        // the payload loop ignores unknown payloads, so only the validator
+        // standing in front of it keeps this from reading as a clean module.
+        let mut empty = module(&[], &["f"], &[SPEC]);
+        section(id, Vec::new(), &mut empty);
+        assert_eq!(
+            parse(&empty).err(),
+            Some(ScanError::Invalid),
+            "empty section id {id}",
+        );
+    }
+}
+
+/// The smallest legal module there is: eight bytes, no sections. Pinning the
+/// hash from outside the crate proves the report describes those bytes and not
+/// something the builder padded on the way.
+#[test]
+fn test_empty_valid_wasm_module() {
+    let bytes = b"\0asm\x01\0\0\0".to_vec();
+    let m = parse(&bytes).expect("the preamble alone is a module");
+    assert!(m.function_imports.is_empty());
+    assert!(m.function_exports.is_empty());
+    assert!(m.custom_sections.is_empty());
+
+    let r = scan(&bytes, &KnownBadHashes::default()).unwrap();
+    assert_eq!(
+        r.wasm_sha256,
+        "93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476",
+    );
+    assert_eq!(r.ruleset_version, RULESET_VERSION);
+    assert_eq!(r.not_checked, scan_core::report::NOT_CHECKED);
+    assert_eq!(codes(&bytes), ["S-NO-SPEC"]);
+    assert!(!r.claimed_meta.spec_present);
+    assert_eq!(r.claimed_meta.protocol_version, None);
+
+    // Same bytes, same report: no wall clock, no iteration order in the output.
+    assert_eq!(
+        r,
+        scan(&bytes, &KnownBadHashes::default()).unwrap(),
+        "empty module report must be reproducible",
+    );
+    assert_eq!(
+        serde_json::to_string(&r).unwrap(),
+        serde_json::to_string(&scan(&bytes, &KnownBadHashes::default()).unwrap()).unwrap(),
+    );
+}
+
+/// A section header can claim four billion segments in five bytes. Each claim is
+/// anchored by the same section carrying one real segment, which parses, so the
+/// rejection comes from the count. Reaching a typed error at all is the OOM
+/// assertion: a `Vec::with_capacity(count)` would abort the test binary instead.
+#[test]
+fn test_huge_segment_count_no_oom() {
+    for (label, id, build, one) in [
+        ("data", 11u8, memory_only as fn() -> Vec<u8>, ONE_DATA),
+        ("element", 9, table_and_func, ONE_ELEM),
+    ] {
+        let mut control = build();
+        section(id, claimed(1, one), &mut control);
+        assert!(
+            parse(&control).is_ok(),
+            "the one-segment {label} control must parse",
+        );
+
+        // Over-claiming by a single entry fails too, so a huge count cannot
+        // simply read as an empty section and pass.
+        for (count, carry) in [
+            (2, one),
+            (1_000, &[][..]),
+            (500_000, &[][..]),
+            (u32::MAX, &[][..]),
+        ] {
+            let mut bytes = build();
+            section(id, claimed(count, carry), &mut bytes);
+            assert!(
+                bytes.len() < 64,
+                "{label} count {count} is a {}-byte file",
+                bytes.len(),
+            );
+            assert_eq!(
+                parse(&bytes).err(),
+                Some(ScanError::Invalid),
+                "{label} count {count}",
+            );
+            assert_eq!(
+                scan(&bytes, &KnownBadHashes::default()).err(),
+                Some(ScanError::Invalid),
+                "{label} count {count} via scan",
+            );
+        }
+    }
+
+    // The data count section (id 12) states how many segments follow, which is
+    // the earliest place an allocation could be driven by a hostile number.
+    for count in [1u32, 2, 100_000, u32::MAX] {
+        let mut bytes = memory_only();
+        section(12, claimed(count, &[]), &mut bytes);
+        section(11, claimed(1, ONE_DATA), &mut bytes);
+        let result = parse(&bytes);
+        assert_eq!(
+            result.is_ok(),
+            count == 1,
+            "data count {count} against one segment: {:?}",
+            result.err().map(|e| e.code()),
+        );
+    }
 }
