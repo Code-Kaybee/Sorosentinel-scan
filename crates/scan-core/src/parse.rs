@@ -1,6 +1,8 @@
 //! Validates and parses a core WASM module with size and count caps.
 
-use wasmparser::{Encoding, ExternalKind, Parser, Payload, TypeRef, Validator, WasmFeatures};
+use wasmparser::{
+    Encoding, ExternalKind, Operator, Parser, Payload, TypeRef, Validator, WasmFeatures,
+};
 
 use crate::limits::{
     MAX_CUSTOM_SECTIONS, MAX_ENV_META_BYTES, MAX_ENV_META_SECTIONS, MAX_EXPORTS, MAX_IMPORTS,
@@ -26,6 +28,12 @@ pub struct Module {
     /// Each `contractspecv0` body seen, under the same rule: oversized is
     /// kept as empty, because an unreadable spec must not read as no functions.
     pub spec_bodies: Vec<Vec<u8>>,
+    /// Whether any function body dispatches through a table (`call_indirect` or
+    /// `return_call_indirect`). This is read from the code section, so it is a
+    /// measured property of the bytecode rather than an author claim, and it says
+    /// only that the operator is present: which tables, functions and types take
+    /// part is not resolved.
+    pub has_table_dispatch: bool,
 }
 
 impl Module {
@@ -102,6 +110,26 @@ pub fn parse(bytes: &[u8]) -> Result<Module, ScanError> {
                         .push(if retain { data.to_vec() } else { Vec::new() });
                 }
                 m.custom_sections.push(name);
+            }
+            Payload::CodeSectionEntry(body) => {
+                // Reading the operators is bounded by `MAX_PAYLOADS` (one payload
+                // per function body) and `MAX_MODULE_BYTES` (the whole input), and
+                // stops at the first table dispatch. Only presence is recorded; the
+                // table, type and function targets are not resolved. Both opcodes
+                // dispatch through a table, so checking one would leave the other as
+                // a way to hide the dispatch.
+                let reader = body
+                    .get_operators_reader()
+                    .map_err(|_| ScanError::Invalid)?;
+                for op in reader {
+                    if matches!(
+                        op.map_err(|_| ScanError::Invalid)?,
+                        Operator::CallIndirect { .. } | Operator::ReturnCallIndirect { .. }
+                    ) {
+                        m.has_table_dispatch = true;
+                        break;
+                    }
+                }
             }
             _ => {}
         }

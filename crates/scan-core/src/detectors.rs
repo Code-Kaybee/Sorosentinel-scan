@@ -6,10 +6,17 @@
 //!   ledger.update_current_contract_wasm      = ("l", "6")
 //!   ledger.create_contract                   = ("l", "3")
 //!   ledger.create_contract_with_constructor  = ("l", "e")
+//!   ledger.create_asset_contract             = ("l", "4")
 //!   call.call                                = ("d", "_")
 //!   call.try_call                            = ("d", "0")
+//! `create_asset_contract` is the host function that deploys a Stellar Asset
+//! Contract. The name `deploy_asset_contract` does not exist in any vendored
+//! env.json (22.1.3 through 30.0.0), so nothing is detected under it.
 //! Custom section names verified against soroban-sdk v29.0.1 and
 //! rs-soroban-env v30.0.0: contractspecv0, contractmetav0, contractenvmetav0.
+//! `S-CALL-INDIRECT` is not an import: it is a table dispatch — the `0x11`
+//! `call_indirect` or the `0x13` `return_call_indirect` operator — found in a
+//! function body by `crate::parse`.
 
 use std::collections::BTreeMap;
 
@@ -31,6 +38,7 @@ pub const OLD_PROTOCOL_FLOOR: u32 = 21;
 const UPDATE_CURRENT_CONTRACT_WASM: (&str, &str) = ("l", "6");
 const CREATE_CONTRACT: (&str, &str) = ("l", "3");
 const CREATE_CONTRACT_WITH_CONSTRUCTOR: (&str, &str) = ("l", "e");
+const CREATE_ASSET_CONTRACT: (&str, &str) = ("l", "4");
 const CALL: (&str, &str) = ("d", "_");
 const TRY_CALL: (&str, &str) = ("d", "0");
 
@@ -48,11 +56,17 @@ pub fn detect(
     if has(UPDATE_CURRENT_CONTRACT_WASM) {
         out.push(informational("S-UPGRADEABLE"));
     }
-    if has(CREATE_CONTRACT) || has(CREATE_CONTRACT_WITH_CONSTRUCTOR) {
+    if has(CREATE_CONTRACT) || has(CREATE_CONTRACT_WITH_CONSTRUCTOR) || has(CREATE_ASSET_CONTRACT) {
         out.push(informational("S-CREATES-CONTRACTS"));
     }
     if has(CALL) || has(TRY_CALL) {
         out.push(informational("S-CROSS-CALL"));
+    }
+    // Dynamic dispatch: the set of callees is not fixed by the imports, so the
+    // static call graph is only partly visible. Presence of the operator is the
+    // claim; whether it is ever reached is not analyzed.
+    if m.has_table_dispatch {
+        out.push(informational("S-CALL-INDIRECT"));
     }
     if !m.has_custom_section(SPEC_SECTION) {
         out.push(informational("S-NO-SPEC"));

@@ -17,6 +17,13 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
   Guard, which ADR 0003 (owned by `sorosentinel-intel`) keeps parked. Every
   action it calls is pinned by commit SHA, and `make action-test` is part of
   `make verify`.
+- `feat(scan-core)`: `S-CALL-INDIRECT`, an informational indicator for a module
+  whose code section dispatches through a table with `call_indirect`. The
+  operator is read from the bytecode, so the report says the static call graph
+  is only partly visible; whether any dispatch is reached is not analyzed.
+  `S-CREATES-CONTRACTS` now also covers `ledger.create_asset_contract`
+  (`("l", "4")`), the host function that deploys a Stellar Asset Contract.
+  `RULESET_VERSION` is `2026.12.0` because both change what a report emits.
 
 ## [0.1.0] - 2026-11-01
 

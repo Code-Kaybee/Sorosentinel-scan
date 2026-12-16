@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{leb, module, name, section};
+use common::{Dispatch, leb, module, module_dispatch, name, section};
 use scan_core::limits::{
     MAX_CUSTOM_SECTIONS, MAX_ENV_META_BYTES, MAX_ENV_META_SECTIONS, MAX_MODULE_BYTES,
     MAX_SPEC_BYTES, MAX_SPEC_SECTIONS,
@@ -1397,4 +1397,139 @@ fn test_custom_section_size_cap() {
         "{} bytes retained, cap is {bound}",
         retained(&parsed)
     );
+}
+
+// ---- issues #101, #109, #110, #111 ----
+
+#[test]
+fn test_cross_contract_call_indicator() {
+    // Either host call function, on its own, raises it.
+    for import in [("d", "_"), ("d", "0")] {
+        assert_eq!(
+            codes(&module(&[import], &["f"], &[SPEC])),
+            ["S-CROSS-CALL"],
+            "{import:?}"
+        );
+    }
+    // Having both is one capability, reported once.
+    assert_eq!(
+        codes(&module(&[("d", "_"), ("d", "0")], &["f"], &[SPEC])),
+        ["S-CROSS-CALL"]
+    );
+
+    // A pure compute contract: no host calls, exports only, does not trigger it.
+    let pure = module(&[], &["add"], &[SPEC]);
+    assert!(codes(&pure).is_empty());
+
+    // It describes a capability, so it never stands up as a finding on its own.
+    let r = scan(
+        &module(&[("d", "_")], &["f"], &[SPEC]),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    assert!(r.indicators.iter().all(|i| i.informational));
+    assert!(!r.not_checked.is_empty(), "disclosures are preserved");
+}
+
+#[test]
+fn test_deploy_asset_contract_import() {
+    // The issue names `deploy_asset_contract`. No vendored env.json (22.1.3 through
+    // 30.0.0) defines it; the host function that deploys a Stellar Asset Contract is
+    // `create_asset_contract`, whose compact code is ("l", "4") in all six. That is
+    // the surface detected here, under its real name.
+    assert_eq!(
+        codes(&module(&[("l", "4")], &["f"], &[SPEC])),
+        ["S-CREATES-CONTRACTS"]
+    );
+
+    // Together with the other creation imports it is still one capability.
+    assert_eq!(
+        codes(&module(&[("l", "4"), ("l", "3")], &["f"], &[SPEC])),
+        ["S-CREATES-CONTRACTS"]
+    );
+
+    // Negative: neighbouring `ledger` codes are not contract creation. ("l","6") is
+    // upgradeability and is covered by `upgradeable`, so it is not repeated here.
+    for import in [("l", "5"), ("l", "7"), ("l", "9")] {
+        assert!(
+            codes(&module(&[import], &["f"], &[SPEC])).is_empty(),
+            "{import:?} was treated as contract creation"
+        );
+    }
+}
+
+#[test]
+fn test_non_soroban_host_imports() {
+    // A module importing foreign host modules is parsed and reported, not rejected.
+    let bytes = module(
+        &[("wasi_snapshot_preview1", "fd_write"), ("env", "abort")],
+        &["f"],
+        &[SPEC],
+    );
+    let parsed = parse(&bytes).expect("foreign imports still parse");
+    assert!(parsed.imports("wasi_snapshot_preview1", "fd_write"));
+    assert!(parsed.imports("env", "abort"));
+
+    // They surface in the parsed imports, and no indicator is invented for them:
+    // the report stays silent about capabilities the module did not claim.
+    let r = scan(&bytes, &KnownBadHashes::default()).unwrap();
+    assert!(r.indicators.is_empty(), "{:?}", r.indicators);
+    assert_eq!(r.not_checked.len(), 6, "not_checked is never trimmed");
+
+    // Mixed imports: the Soroban call import is still detected next to a foreign one.
+    assert_eq!(
+        codes(&module(
+            &[("wasi_snapshot_preview1", "fd_write"), ("d", "_")],
+            &["f"],
+            &[SPEC]
+        )),
+        ["S-CROSS-CALL"]
+    );
+}
+
+#[test]
+fn test_call_indirect_detection() {
+    let indirect = module_dispatch(&[("d", "_")], Dispatch::CallIndirect);
+    let direct = module_dispatch(&[("d", "_")], Dispatch::Direct);
+
+    assert_eq!(
+        codes(&indirect),
+        ["S-CALL-INDIRECT", "S-CROSS-CALL"],
+        "a table dispatch is reported alongside the host calls"
+    );
+    // The same module whose body ends instead of dispatching reports false.
+    assert_eq!(codes(&direct), ["S-CROSS-CALL"]);
+    assert_eq!(
+        codes(&module_dispatch(&[], Dispatch::CallIndirect)),
+        ["S-CALL-INDIRECT"]
+    );
+
+    // `return_call_indirect` dispatches through the same table, so a module that
+    // swaps the opcode does not become less opaque.
+    assert_eq!(
+        codes(&module_dispatch(
+            &[("d", "_")],
+            Dispatch::ReturnCallIndirect
+        )),
+        ["S-CALL-INDIRECT", "S-CROSS-CALL"]
+    );
+
+    // Informational: presence of the operator limits static call-graph visibility,
+    // it is not a finding about what the module does.
+    let r = scan(&indirect, &KnownBadHashes::default()).unwrap();
+    let found = r
+        .indicators
+        .iter()
+        .find(|i| i.code == "S-CALL-INDIRECT")
+        .expect("S-CALL-INDIRECT emitted");
+    assert!(found.informational);
+
+    // Operator traversal must survive hostile code sections.
+    for i in 0..indirect.len() {
+        for flip in [0x01u8, 0x80, 0xff] {
+            let mut mutated = indirect.clone();
+            mutated[i] ^= flip;
+            let _ = scan(&mutated, &KnownBadHashes::default());
+        }
+    }
 }
