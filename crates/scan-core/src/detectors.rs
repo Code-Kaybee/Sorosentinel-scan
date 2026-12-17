@@ -7,11 +7,19 @@
 //!   ledger.create_contract                   = ("l", "3")
 //!   ledger.create_contract_with_constructor  = ("l", "e")
 //!   ledger.create_asset_contract             = ("l", "4")
+//!   ledger.put_contract_data                 = ("l", "_")
+//!   ledger.del_contract_data                 = ("l", "2")
+//!   address.require_auth                     = ("a", "0")
+//!   address.require_auth_for_args            = ("a", "_")
+//!   address.authorize_as_curr_contract       = ("a", "3")
 //!   call.call                                = ("d", "_")
 //!   call.try_call                            = ("d", "0")
 //! `create_asset_contract` is the host function that deploys a Stellar Asset
 //! Contract. The name `deploy_asset_contract` does not exist in any vendored
 //! env.json (22.1.3 through 30.0.0), so nothing is detected under it.
+//! The storage-write and auth codes above are identical in env.json at
+//! rs-soroban-env v22.1.3, v29.0.1 and v30.0.0, so one set of constants covers
+//! modules built against any of them.
 //! Custom section names verified against soroban-sdk v29.0.1 and
 //! rs-soroban-env v30.0.0: contractspecv0, contractmetav0, contractenvmetav0.
 //! `S-CALL-INDIRECT` is not an import: it is a table dispatch — the `0x11`
@@ -39,8 +47,19 @@ const UPDATE_CURRENT_CONTRACT_WASM: (&str, &str) = ("l", "6");
 const CREATE_CONTRACT: (&str, &str) = ("l", "3");
 const CREATE_CONTRACT_WITH_CONSTRUCTOR: (&str, &str) = ("l", "e");
 const CREATE_ASSET_CONTRACT: (&str, &str) = ("l", "4");
+const PUT_CONTRACT_DATA: (&str, &str) = ("l", "_");
+const DEL_CONTRACT_DATA: (&str, &str) = ("l", "2");
+const REQUIRE_AUTH: (&str, &str) = ("a", "0");
+const REQUIRE_AUTH_FOR_ARGS: (&str, &str) = ("a", "_");
 const CALL: (&str, &str) = ("d", "_");
 const TRY_CALL: (&str, &str) = ("d", "0");
+
+/// Host functions that write the contract's own storage, each with the name
+/// reported as evidence. A delete is a write: it changes stored state.
+const STORAGE_WRITES: [(&str, (&str, &str)); 2] = [
+    ("ledger.put_contract_data", PUT_CONTRACT_DATA),
+    ("ledger.del_contract_data", DEL_CONTRACT_DATA),
+];
 
 /// Runs every detector. Output is sorted by code, so it is deterministic.
 /// `claim` is what the module says about its own interface version, if anything.
@@ -67,6 +86,28 @@ pub fn detect(
     // claim; whether it is ever reached is not analyzed.
     if m.has_table_dispatch {
         out.push(informational("S-CALL-INDIRECT"));
+    }
+    // A module that writes its own storage but imports neither auth host function
+    // never asked the host to verify a signature for the caller. This is an import
+    // list, not a behaviour trace, so it over-reports on purpose: a write can be
+    // reached through `call`, and the check can live in the called contract.
+    // `address.authorize_as_curr_contract` deliberately does not suppress it —
+    // that call authorizes as the contract itself, which is the opposite of
+    // requiring a signer. Informational, so it never raises a level alone, and
+    // `NC-AUTH-CHECKS` stays in `not_checked` because auth logic is not analyzed.
+    let writes: Vec<&str> = STORAGE_WRITES
+        .iter()
+        .filter(|(_, import)| has(*import))
+        .map(|(name, _)| *name)
+        .collect();
+    if !writes.is_empty() && !has(REQUIRE_AUTH) && !has(REQUIRE_AUTH_FOR_ARGS) {
+        let mut facts = BTreeMap::new();
+        facts.insert("storage_write_imports".to_owned(), writes.join(","));
+        out.push(Indicator {
+            code: "S-NO-AUTH-CHECK",
+            informational: true,
+            facts,
+        });
     }
     if !m.has_custom_section(SPEC_SECTION) {
         out.push(informational("S-NO-SPEC"));
