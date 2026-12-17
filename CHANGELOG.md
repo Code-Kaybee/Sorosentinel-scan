@@ -38,6 +38,12 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
   under them, zero-length `contractspecv0` / `contractenvmetav0` sections, the
   per-import basis of `S-CREATES-CONTRACTS`, and the storage-write/auth matrix
   above.
+- `feat(scan-core)`: `S-CREATES-CONTRACTS` now also covers `ledger.upload_wasm`
+  (`("l", "5")`, exposed by `soroban-sdk` as `Deployer::upload_contract_wasm`)
+  as part of the contract-deployment surface. `RULESET_VERSION` is `2026.12.2`.
+- `test(scan-core)`: add `test_function_code_count_mismatch`,
+  `test_upgradeable_indicator_positive_and_negative`, and
+  `test_upload_contract_wasm_import`.
 
 ## [0.1.0] - 2026-11-01
 

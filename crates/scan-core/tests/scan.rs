@@ -1448,9 +1448,10 @@ fn test_deploy_asset_contract_import() {
         ["S-CREATES-CONTRACTS"]
     );
 
-    // Negative: neighbouring `ledger` codes are not contract creation. ("l","6") is
-    // upgradeability and is covered by `upgradeable`, so it is not repeated here.
-    for import in [("l", "5"), ("l", "7"), ("l", "9")] {
+    // Negative: neighbouring `ledger` codes are not contract creation. ("l","5") is
+    // `upload_wasm` (covered by `test_upload_contract_wasm_import`) and ("l","6") is
+    // upgradeability (covered by `upgradeable`), so neither is repeated here.
+    for import in [("l", "0"), ("l", "7"), ("l", "9")] {
         assert!(
             codes(&module(&[import], &["f"], &[SPEC])).is_empty(),
             "{import:?} was treated as contract creation"
@@ -1722,6 +1723,7 @@ fn test_creates_contracts_indicator() {
         ("ledger.create_contract", ("l", "3")),
         ("ledger.create_contract_with_constructor", ("l", "e")),
         ("ledger.create_asset_contract", ("l", "4")),
+        ("ledger.upload_wasm", ("l", "5")),
     ];
     for (human, import) in creators {
         assert_eq!(
@@ -1731,7 +1733,7 @@ fn test_creates_contracts_indicator() {
         );
     }
 
-    // All three at once is one capability, reported once, informationally.
+    // All four at once is one capability, reported once, informationally.
     let imports: Vec<(&str, &str)> = creators.iter().map(|(_, import)| *import).collect();
     let r = scan(
         &module(&imports, &["deploy"], &[SPEC]),
@@ -1751,16 +1753,9 @@ fn test_creates_contracts_indicator() {
     );
     assert_eq!(r.not_checked, NOT_CHECKED.to_vec());
 
-    // Negative fixtures: reading, uploading and replacing are not creating, and a
+    // Negative fixtures: reading and replacing are not creating, and a
     // matching code in a foreign module or with extra digits does not match.
-    for import in [
-        ("l", "0"),
-        ("l", "1"),
-        ("l", "5"),
-        ("l", "6"),
-        ("x", "3"),
-        ("l", "03"),
-    ] {
+    for import in [("l", "0"), ("l", "1"), ("l", "6"), ("x", "3"), ("l", "03")] {
         let got = codes(&module(&[import], &["deploy"], &[SPEC]));
         assert!(
             !got.contains(&"S-CREATES-CONTRACTS"),
@@ -1873,6 +1868,34 @@ fn test_missing_auth_import_matrix() {
         )),
         ["S-NO-AUTH-CHECK"],
     );
+}
+
+// ---- issues #97, #99, #108 ----
+
+/// Assembles a minimal core module with `fn_count` entries in the Function
+/// section (id 3) and `body_count` empty bodies in the Code section (id 10).
+/// When either count is `None`, that section is omitted entirely.
+fn module_with_function_and_code_counts(
+    fn_count: Option<usize>,
+    body_count: Option<usize>,
+) -> Vec<u8> {
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+    section(1, vec![1, 0x60, 0, 0], &mut m);
+    if let Some(count) = fn_count {
+        let mut funcs = Vec::new();
+        leb(count as u32, &mut funcs);
+        funcs.extend(std::iter::repeat_n(0u8, count));
+        section(3, funcs, &mut m);
+    }
+    if let Some(count) = body_count {
+        let mut code = Vec::new();
+        leb(count as u32, &mut code);
+        for _ in 0..count {
+            code.extend([2, 0, 0x0b]); // body size 2: 0 locals, end
+        }
+        section(10, code, &mut m);
+    }
+    m
 }
 
 // ---- #77 #78 #79 #81 module-size, section-count and hostile varints ----
@@ -1989,6 +2012,94 @@ fn spine(order: &[u8]) -> Vec<u8> {
         section(*id, body, &mut m);
     }
     m
+}
+
+#[test]
+fn test_function_code_count_mismatch() {
+    // Control: matching counts (5 functions, 5 bodies) must parse and scan cleanly,
+    // so the rejections below can only come from the count mismatch.
+    let valid = module_with_function_and_code_counts(Some(5), Some(5));
+    assert!(parse(&valid).is_ok(), "matching 5/5 module must parse");
+    assert!(
+        scan(&valid, &KnownBadHashes::default()).is_ok(),
+        "matching 5/5 module must scan"
+    );
+
+    let cases: [(&str, Option<usize>, Option<usize>); 4] = [
+        ("5 functions declared, 2 code bodies", Some(5), Some(2)),
+        ("2 functions declared, 5 code bodies", Some(2), Some(5)),
+        ("5 functions declared, no code section", Some(5), None),
+        ("no function section, 2 code bodies", None, Some(2)),
+    ];
+    for (label, fn_count, body_count) in cases {
+        let bytes = module_with_function_and_code_counts(fn_count, body_count);
+        assert_eq!(parse(&bytes).err(), Some(ScanError::Invalid), "{label}");
+        assert_eq!(
+            scan(&bytes, &KnownBadHashes::default()).err(),
+            Some(ScanError::Invalid),
+            "{label}",
+        );
+    }
+}
+
+#[test]
+fn test_upgradeable_indicator_positive_and_negative() {
+    // `ledger.update_current_contract_wasm` has compact code ("l", "6") in
+    // soroban-env-common/env.json (rs-soroban-env v22.1.3 through v30.0.0).
+    // The indicator carries no facts in this ruleset, so a single-import fixture
+    // pins the exact parsed host import to the emitted indicator.
+    let positive = module(&[("l", "6")], &["upgrade"], &[SPEC]);
+    let parsed = parse(&positive).expect("positive fixture must parse");
+    assert_eq!(
+        parsed.function_imports,
+        vec![("l".to_owned(), "6".to_owned())],
+        "exact host import recorded by parser"
+    );
+    let report = scan(&positive, &KnownBadHashes::default()).expect("positive fixture must scan");
+    assert_eq!(
+        report.indicators.iter().map(|i| i.code).collect::<Vec<_>>(),
+        ["S-UPGRADEABLE"]
+    );
+    assert!(
+        report.indicators[0].informational,
+        "never raises a level alone"
+    );
+    assert!(
+        report.not_checked.contains(&"NC-UPGRADE-AUTHORITY"),
+        "{:?}",
+        report.not_checked
+    );
+    assert_eq!(report.not_checked, NOT_CHECKED.to_vec());
+
+    // Negative fixtures: no imports, neighbouring `ledger` codes, foreign module
+    // with the same function code, and extra-digit variants must not trigger it.
+    assert!(codes(&module(&[], &["upgrade"], &[SPEC])).is_empty());
+    for import in [
+        ("l", "0"),
+        ("l", "1"),
+        ("l", "3"),
+        ("l", "4"),
+        ("l", "5"),
+        ("l", "7"),
+        ("l", "e"),
+        ("x", "6"),
+        ("l", "06"),
+        ("l", "60"),
+    ] {
+        let got = codes(&module(&[import], &["upgrade"], &[SPEC]));
+        assert!(
+            !got.contains(&"S-UPGRADEABLE"),
+            "{import:?} must not trigger S-UPGRADEABLE: {got:?}",
+        );
+    }
+
+    // A custom spec naming `update_current_contract_wasm` is an author claim,
+    // not a host import, so it must not trigger S-UPGRADEABLE.
+    let claimed = spec_function("update_current_contract_wasm");
+    assert!(
+        codes(&module(&[], &["upgrade"], &[("contractspecv0", &claimed)])).is_empty(),
+        "spec claim alone must not trigger S-UPGRADEABLE"
+    );
 }
 
 #[test]
@@ -2310,6 +2421,55 @@ fn test_malformed_leb128_section_length() {
         None,
         "a five-byte overlong encoding of 4 is inside the width bound",
     );
+}
+
+#[test]
+fn test_upload_contract_wasm_import() {
+    // `ledger.upload_wasm` ("l", "5") in soroban-env-common/env.json (exposed by
+    // soroban-sdk as `Deployer::upload_contract_wasm`) stages arbitrary bytecode
+    // on-chain and is part of the contract-deployment surface.
+    let positive = module(&[("l", "5")], &["upload"], &[SPEC]);
+    let parsed = parse(&positive).expect("positive fixture must parse");
+    assert_eq!(
+        parsed.function_imports,
+        vec![("l".to_owned(), "5".to_owned())]
+    );
+    let report = scan(&positive, &KnownBadHashes::default()).expect("positive fixture must scan");
+    assert_eq!(
+        report.indicators.iter().map(|i| i.code).collect::<Vec<_>>(),
+        ["S-CREATES-CONTRACTS"]
+    );
+    assert!(
+        report.indicators[0].informational,
+        "never raises a level alone"
+    );
+    assert_eq!(report.not_checked, NOT_CHECKED.to_vec());
+
+    // Combined with other contract-deployment imports, it still reports one
+    // deduplicated S-CREATES-CONTRACTS capability.
+    assert_eq!(
+        codes(&module(&[("l", "5"), ("l", "3")], &["deploy"], &[SPEC])),
+        ["S-CREATES-CONTRACTS"]
+    );
+
+    // Negative fixtures: no imports, neighbouring non-deployment `ledger` codes,
+    // foreign module with code "5", and extra-digit variants must not trigger it.
+    assert!(codes(&module(&[], &["upload"], &[SPEC])).is_empty());
+    for import in [
+        ("l", "0"),
+        ("l", "1"),
+        ("l", "6"),
+        ("l", "7"),
+        ("l", "9"),
+        ("x", "5"),
+        ("l", "05"),
+    ] {
+        let got = codes(&module(&[import], &["upload"], &[SPEC]));
+        assert!(
+            !got.contains(&"S-CREATES-CONTRACTS"),
+            "{import:?} must not trigger S-CREATES-CONTRACTS: {got:?}",
+        );
+    }
 }
 
 #[test]

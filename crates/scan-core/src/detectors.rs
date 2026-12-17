@@ -7,6 +7,7 @@
 //!   ledger.create_contract                   = ("l", "3")
 //!   ledger.create_contract_with_constructor  = ("l", "e")
 //!   ledger.create_asset_contract             = ("l", "4")
+//!   ledger.upload_wasm                       = ("l", "5")
 //!   ledger.put_contract_data                 = ("l", "_")
 //!   ledger.del_contract_data                 = ("l", "2")
 //!   address.require_auth                     = ("a", "0")
@@ -17,6 +18,9 @@
 //! `create_asset_contract` is the host function that deploys a Stellar Asset
 //! Contract. The name `deploy_asset_contract` does not exist in any vendored
 //! env.json (22.1.3 through 30.0.0), so nothing is detected under it.
+//! `ledger.upload_wasm` (`("l", "5")`, exposed by `soroban-sdk` as
+//! `Deployer::upload_contract_wasm`) stages new WASM bytecode on-chain and is
+//! part of the contract-deployment surface (`S-CREATES-CONTRACTS`).
 //! The storage-write and auth codes above are identical in env.json at
 //! rs-soroban-env v22.1.3, v29.0.1 and v30.0.0, so one set of constants covers
 //! modules built against any of them.
@@ -47,6 +51,7 @@ const UPDATE_CURRENT_CONTRACT_WASM: (&str, &str) = ("l", "6");
 const CREATE_CONTRACT: (&str, &str) = ("l", "3");
 const CREATE_CONTRACT_WITH_CONSTRUCTOR: (&str, &str) = ("l", "e");
 const CREATE_ASSET_CONTRACT: (&str, &str) = ("l", "4");
+const UPLOAD_WASM: (&str, &str) = ("l", "5");
 const PUT_CONTRACT_DATA: (&str, &str) = ("l", "_");
 const DEL_CONTRACT_DATA: (&str, &str) = ("l", "2");
 const REQUIRE_AUTH: (&str, &str) = ("a", "0");
@@ -75,7 +80,11 @@ pub fn detect(
     if has(UPDATE_CURRENT_CONTRACT_WASM) {
         out.push(informational("S-UPGRADEABLE"));
     }
-    if has(CREATE_CONTRACT) || has(CREATE_CONTRACT_WITH_CONSTRUCTOR) || has(CREATE_ASSET_CONTRACT) {
+    if has(CREATE_CONTRACT)
+        || has(CREATE_CONTRACT_WITH_CONSTRUCTOR)
+        || has(CREATE_ASSET_CONTRACT)
+        || has(UPLOAD_WASM)
+    {
         out.push(informational("S-CREATES-CONTRACTS"));
     }
     if has(CALL) || has(TRY_CALL) {
