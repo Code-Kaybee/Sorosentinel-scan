@@ -1874,3 +1874,535 @@ fn test_missing_auth_import_matrix() {
         ["S-NO-AUTH-CHECK"],
     );
 }
+
+// ---- #77 #78 #79 #81 module-size, section-count and hostile varints ----
+
+/// A well-formed module whose total length is exactly `total` bytes: one trailing
+/// custom section absorbs the remainder, so `total` is the only thing that varies
+/// between the size-cap cases and nothing else about the bytes is hostile.
+fn module_of_len(total: usize) -> Vec<u8> {
+    let base = module(&[], &[], &[]);
+    for skew in 0..8i64 {
+        for sign in [1i64, -1] {
+            let data = total as i64 - base.len() as i64 - 4 + sign * skew;
+            if data < 0 {
+                continue;
+            }
+            let mut body = Vec::new();
+            name("x", &mut body);
+            body.resize(body.len() + data as usize, b'p');
+            let mut m = base.clone();
+            section(0, body, &mut m);
+            if m.len() == total {
+                return m;
+            }
+        }
+    }
+    panic!("no well-formed module lands on exactly {total} bytes");
+}
+
+/// `count` custom sections carrying an empty name and no data: the section-flooding
+/// shape from #78, at three bytes a section. Tens of thousands of them still fit well
+/// inside the module-size cap, so only a count can stop them.
+fn custom_flood(count: usize) -> Vec<u8> {
+    let mut m = module(&[], &[], &[]);
+    for _ in 0..count {
+        let mut body = Vec::new();
+        name("", &mut body);
+        section(0, body, &mut m);
+    }
+    m
+}
+
+/// A module declaring `count` functions with empty bodies. `common::module` gives every
+/// export its own body, so this holds the export table still while the body count
+/// moves: the payload cap is reached without the export cap being in sight.
+fn fn_bodies(count: usize) -> Vec<u8> {
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+    section(1, vec![1, 0x60, 0, 0], &mut m);
+    let mut funcs = Vec::new();
+    leb(count as u32, &mut funcs);
+    funcs.extend(std::iter::repeat_n(0u8, count));
+    section(3, funcs, &mut m);
+    let mut ex = Vec::new();
+    leb(1u32, &mut ex);
+    name("f", &mut ex);
+    ex.push(0x00);
+    leb(0u32, &mut ex);
+    section(7, ex, &mut m);
+    let mut code = Vec::new();
+    leb(count as u32, &mut code);
+    code.extend(std::iter::repeat_n([2u8, 0, 0x0b], count).flatten());
+    section(10, code, &mut m);
+    m
+}
+
+/// A module whose single section header is written by hand, so the length varint can be
+/// hostile in ways `common::section` cannot express: that helper only ever writes the
+/// minimal encoding of a length it computed itself.
+fn custom_with_len(id: u8, len_bytes: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+    m.push(id);
+    m.extend_from_slice(len_bytes);
+    m.extend_from_slice(payload);
+    m
+}
+
+/// Names for the entries `spine` repeats, so two copies of a section never collide on a
+/// name and a refusal cannot be blamed on a duplicate identifier.
+const SPINE_NAMES: [&str; 4] = ["a", "b", "c", "d"];
+
+/// The core sections, each with one fixed body, emitted in `order`. Repeating an id or
+/// moving it earlier therefore changes the sequence and nothing else: the bodies are the
+/// ones the legal order accepts, and the import fields and export names come from
+/// `SPINE_NAMES`, so a repeated section is not also a repeated name.
+fn spine(order: &[u8]) -> Vec<u8> {
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+    let mut imports = 0usize;
+    let mut exports = 0usize;
+    for id in order {
+        let body: Vec<u8> = match id {
+            1 => vec![1, 0x60, 0, 0], // one func type () -> ()
+            2 => {
+                let mut b = vec![1u8];
+                name("l", &mut b);
+                name(SPINE_NAMES[imports % SPINE_NAMES.len()], &mut b);
+                imports += 1;
+                b.extend([0x00, 0x00]); // func import of type 0
+                b
+            }
+            3 => vec![1, 0],                            // one function of type 0
+            4 => vec![1, 0x70, 0x00, 0x01],             // one funcref table, min 1
+            6 => vec![1, 0x7f, 0x00, 0x41, 0x00, 0x0b], // one i32 global = 0
+            7 => {
+                let mut b = vec![1u8];
+                name(SPINE_NAMES[exports % SPINE_NAMES.len()], &mut b);
+                exports += 1;
+                b.push(0x00);
+                leb(0u32, &mut b); // func 0
+                b
+            }
+            8 => vec![0],              // start at func 0
+            10 => vec![1, 2, 0, 0x0b], // one body, no locals
+            _ => Vec::new(),
+        };
+        section(*id, body, &mut m);
+    }
+    m
+}
+
+#[test]
+fn test_module_size_cap_boundary() {
+    // #77 names `MAX_WASM_BYTES`. The cap that exists in `limits.rs` is
+    // `MAX_MODULE_BYTES`, so the boundary is pinned against that constant; if it is
+    // ever renamed or retuned, this test moves with it rather than with the issue text.
+    //
+    // At the cap the module is still accepted. The guard is `len > cap`, so a
+    // well-formed 1 MiB module is legal and an off-by-one tightening would fail here.
+    let at_cap = module_of_len(MAX_MODULE_BYTES);
+    assert_eq!(at_cap.len(), MAX_MODULE_BYTES);
+    assert_eq!(
+        parse(&at_cap).err(),
+        None,
+        "exactly the cap must still parse",
+    );
+    assert!(
+        scan(&at_cap, &KnownBadHashes::default()).is_ok(),
+        "exactly the cap must produce a report",
+    );
+
+    // One byte more is refused, both through `parse` and through the `scan` entry point
+    // Intel actually calls.
+    let over = module_of_len(MAX_MODULE_BYTES + 1);
+    assert_eq!(over.len(), MAX_MODULE_BYTES + 1);
+    let err = parse(&over).expect_err("the cap plus one byte must be refused");
+    assert_eq!(err, ScanError::TooLarge);
+    assert_eq!(
+        scan(&over, &KnownBadHashes::default()).err(),
+        Some(ScanError::TooLarge),
+    );
+
+    // The error names the size limit as its own diagnosis rather than as generic
+    // corruption: `too_large` is the stable code the CLI prints and Intel maps to
+    // unanalyzable. It does not embed the byte count, so the limit it stands for is
+    // pinned by the constant above instead of by the message.
+    assert_eq!(err.code(), "too_large");
+    assert_eq!(err.to_string(), "too_large");
+    assert_ne!(err.code(), ScanError::Invalid.code());
+    assert_ne!(err.code(), ScanError::NotCoreModule.code());
+    assert_ne!(err, ScanError::LimitExceeded("sections"));
+
+    // "Fails before the sections are parsed" is a claim about order, and an oversized
+    // well-formed module cannot prove it: a parser that read sections first might still
+    // happen to answer `TooLarge`. Each case below is oversized *and* would answer
+    // differently if any section had been reached, so `TooLarge` here can only mean the
+    // size gate ran ahead of them all.
+    let ordering: Vec<(&str, Vec<u8>)> = vec![
+        // A component header is `not_core_module` once the sniff runs.
+        ("component header", {
+            let mut bytes = COMPONENT_PREAMBLE.to_vec();
+            bytes.resize(MAX_MODULE_BYTES + 1, 0);
+            bytes
+        }),
+        // Bytes that are not WASM are `invalid_wasm` once the validator runs.
+        ("wrong magic", {
+            let mut bytes = module_of_len(MAX_MODULE_BYTES + 1);
+            bytes[..4].copy_from_slice(b"XXXX");
+            bytes
+        }),
+        // A section flood is a limit error once the payload loop runs.
+        ("section flood", {
+            let mut bytes = custom_flood(4000);
+            bytes.resize(MAX_MODULE_BYTES + 1, 0);
+            bytes
+        }),
+    ];
+    for (label, bytes) in &ordering {
+        assert_eq!(bytes.len(), MAX_MODULE_BYTES + 1, "{label}");
+        assert_eq!(
+            parse(bytes).err(),
+            Some(ScanError::TooLarge),
+            "{label} must be refused on size, not on its own defect",
+        );
+    }
+
+    // And the control for that last case: the same flood under the cap is reported as
+    // the section limit, so the size gate really did pre-empt it above.
+    assert_eq!(
+        parse(&custom_flood(4000)).err(),
+        Some(ScanError::LimitExceeded("custom_sections")),
+    );
+}
+
+#[test]
+fn test_section_count_cap() {
+    // #78 names `MAX_SECTIONS`. There is no such constant. Two count caps bind on a
+    // section flood instead, and this pins both of them and which one answers first.
+    let max_custom = scan_core::limits::MAX_CUSTOM_SECTIONS;
+    let max_payloads = scan_core::limits::MAX_PAYLOADS;
+
+    // The 0-byte custom-section bomb at the boundary: the cap itself still parses, so
+    // the error below is about the count and not about the shape being unacceptable.
+    assert_eq!(
+        parse(&custom_flood(max_custom)).err(),
+        None,
+        "exactly {max_custom} empty custom sections must parse",
+    );
+    assert_eq!(
+        scan(&custom_flood(max_custom), &KnownBadHashes::default()).err(),
+        None,
+    );
+    assert_eq!(
+        parse(&custom_flood(max_custom + 1)).err(),
+        Some(ScanError::LimitExceeded("custom_sections")),
+    );
+    assert_eq!(
+        scan(&custom_flood(max_custom + 1), &KnownBadHashes::default()).err(),
+        Some(ScanError::LimitExceeded("custom_sections")),
+    );
+
+    // "Thousands of 0-byte custom sections", as the issue describes it: 12 KB and 600 KB
+    // of file, both far under the 1 MiB module cap, so the count is the only thing that
+    // can stop them. A big bomb must give the same answer as the boundary case, and must
+    // not be laundered into `too_large`.
+    for count in [4000usize, 200_000] {
+        let bytes = custom_flood(count);
+        assert!(
+            bytes.len() < MAX_MODULE_BYTES,
+            "{count} empty sections are a {}-byte file",
+            bytes.len(),
+        );
+        let err = scan(&bytes, &KnownBadHashes::default())
+            .err()
+            .unwrap_or_else(|| panic!("{count} empty sections must not yield a report"));
+        assert_eq!(err, ScanError::LimitExceeded("custom_sections"), "{count}");
+        // The limit is named in the message, which is what Intel surfaces.
+        assert_eq!(err.code(), "limit_exceeded", "{count}");
+        assert_eq!(err.to_string(), "limit_exceeded: custom_sections");
+    }
+
+    // The general section-count cap is `MAX_PAYLOADS`, whose error is the one labelled
+    // "sections". The payload ledger for `fn_bodies(n)` is version + type + function +
+    // export + code-start + one payload per body + end, that is n + 6, so
+    // n = MAX_PAYLOADS - 6 lands exactly on the cap and must still parse.
+    let at = max_payloads - 6;
+    let exact = fn_bodies(at);
+    assert!(
+        exact.len() < MAX_MODULE_BYTES,
+        "the exact-cap module is {} bytes",
+        exact.len(),
+    );
+    assert_eq!(
+        parse(&exact).err(),
+        None,
+        "{at} bodies is {max_payloads} payloads, exactly the cap",
+    );
+    assert!(scan(&exact, &KnownBadHashes::default()).is_ok());
+
+    let over = fn_bodies(at + 1);
+    assert!(
+        over.len() < MAX_MODULE_BYTES,
+        "the payload bomb is {} bytes",
+        over.len(),
+    );
+    let err = parse(&over).expect_err("one payload past the cap must be refused");
+    assert_eq!(err, ScanError::LimitExceeded("sections"));
+    assert_eq!(err.code(), "limit_exceeded");
+    assert_eq!(err.to_string(), "limit_exceeded: sections");
+    assert_eq!(
+        scan(&over, &KnownBadHashes::default()).err(),
+        Some(ScanError::LimitExceeded("sections")),
+    );
+
+    // Many payloads past it is the same refusal, not a slower or different one.
+    assert_eq!(
+        parse(&fn_bodies(max_payloads * 8)).err(),
+        Some(ScanError::LimitExceeded("sections")),
+    );
+
+    // Which cap binds for the issue's exact shape. Custom sections run out of slots at
+    // `MAX_CUSTOM_SECTIONS`, well before `MAX_PAYLOADS` payloads exist, so a flood of
+    // *custom* sections can never produce `LimitExceeded("sections")`. The two limits
+    // are not interchangeable, and asserting the "sections" message for this bomb would
+    // pin a string the code cannot emit.
+    assert!(max_custom < max_payloads);
+    assert_eq!(
+        parse(&custom_flood(max_payloads * 4)).err(),
+        Some(ScanError::LimitExceeded("custom_sections")),
+        "the custom-section cap binds first",
+    );
+}
+
+#[test]
+fn test_malformed_leb128_section_length() {
+    // Control first: the same section with a minimal length varint parses, so every
+    // refusal below is about the varint and not about a broken fixture.
+    let body = [0x01u8, b'A', b'b', b'c'];
+    assert_eq!(
+        parse(&custom_with_len(0, &[0x04], &body)).err(),
+        None,
+        "a four-byte custom section must parse",
+    );
+
+    // varuint32 is bounded at five bytes by the format. Unterminated sequences, six-byte
+    // encodings and values only reachable by wrapping a wider integer all have to come
+    // back as a typed parse error rather than a panic, a truncation, or a clean report.
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        // Unterminated: the continuation bit is set and the input runs out.
+        (
+            "unterminated after 1 byte",
+            custom_with_len(0, &[0x80], &body),
+        ),
+        (
+            "unterminated after 3 bytes",
+            custom_with_len(0, &[0x80, 0x80, 0x80], &body),
+        ),
+        (
+            "unterminated after 5 bytes",
+            custom_with_len(0, &[0x80; 5], &body),
+        ),
+        (
+            "unterminated after 10 bytes",
+            custom_with_len(0, &[0x80; 10], &body),
+        ),
+        // Six bytes for a u32 length. The value is legal in each case, the width is not,
+        // which is the half of the requirement an over-claiming length test does not
+        // cover: 4 and 0 are both representable, so only the sixth byte is objectionable.
+        (
+            "6-byte length, value 4",
+            custom_with_len(0, &[0x84, 0x80, 0x80, 0x80, 0x80, 0x00], &body),
+        ),
+        (
+            "6-byte length, value 0",
+            custom_with_len(0, &[0x80, 0x80, 0x80, 0x80, 0x80, 0x00], &body),
+        ),
+        (
+            "6-byte length, nonzero tail",
+            custom_with_len(0, &[0x84, 0x80, 0x80, 0x80, 0x80, 0x01], &body),
+        ),
+        // Values above u32::MAX. Read modulo 2^32 these would be 0, 4 and a small number
+        // again, so accepting them would turn a hostile varint into a silently truncated
+        // length. Refusal is the assertion that no wrap happened.
+        (
+            "5 bytes for 2^32",
+            custom_with_len(0, &[0x80, 0x80, 0x80, 0x80, 0x10], &body),
+        ),
+        (
+            "5 bytes past u32::MAX",
+            custom_with_len(0, &[0xff, 0xff, 0xff, 0xff, 0x7f], &body),
+        ),
+        (
+            "10 bytes of 0xff then 1",
+            custom_with_len(
+                0,
+                &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01],
+                &body,
+            ),
+        ),
+        // A legal width whose value runs past the end of the file: an over-claim must
+        // fail rather than be clamped to what happens to be there.
+        (
+            "u32::MAX declared, little behind it",
+            custom_with_len(0, &[0xff, 0xff, 0xff, 0xff, 0x0f], &body),
+        ),
+        // The same hostiles in a standard section header, which the validator reaches by
+        // a different path than a custom section.
+        (
+            "type section, unterminated",
+            custom_with_len(1, &[0x80], &body),
+        ),
+        (
+            "type section, 6-byte length",
+            custom_with_len(
+                1,
+                &[0x84, 0x80, 0x80, 0x80, 0x80, 0x00],
+                &[0x01, 0x60, 0x00, 0x00],
+            ),
+        ),
+        // Mid-stream, after a module that already parsed, so the failure cannot be
+        // blamed on the preamble.
+        ("after a valid section", {
+            let mut bytes = module(&[], &["f"], &[SPEC]);
+            bytes.extend([0x00, 0x80]);
+            bytes
+        }),
+        // A hostile varint where a name length lives, inside a section whose own declared
+        // length is perfectly legal.
+        (
+            "name length unterminated",
+            custom_with_len(0, &[0x04], &[0x80, b'a', b'b', b'c']),
+        ),
+        // A hostile varint where an entry count lives, inside a legal section length.
+        ("entry count unterminated", {
+            let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+            section(1, vec![0x80, 0x80, 0x80, 0x80, 0x80], &mut bytes);
+            bytes
+        }),
+    ];
+    for (label, bytes) in &cases {
+        // Every case is a handful of bytes, so size cannot be what rejects it and none of
+        // them can be an allocation vector.
+        assert!(bytes.len() < 64, "{label} is a {}-byte file", bytes.len(),);
+        let err = parse(bytes)
+            .err()
+            .unwrap_or_else(|| panic!("{label} must not parse into a module"));
+        assert_eq!(err, ScanError::Invalid, "{label}");
+        assert_eq!(err.code(), "invalid_wasm", "{label}");
+        assert_eq!(err.to_string(), "invalid_wasm", "{label}");
+        assert_eq!(
+            scan(bytes, &KnownBadHashes::default()).err(),
+            Some(ScanError::Invalid),
+            "{label} via scan",
+        );
+    }
+
+    // The bound is on width, not on canonicity: measured against this wasmparser, two-
+    // and five-byte overlong encodings of the value 4 are accepted while the length stays
+    // satisfiable. Pinning that here makes any future tightening a visible decision
+    // instead of a silent change of parser behaviour.
+    assert_eq!(
+        parse(&custom_with_len(0, &[0x84, 0x00], &body)).err(),
+        None,
+        "a two-byte overlong encoding of 4 is inside the five-byte width bound",
+    );
+    assert_eq!(
+        parse(&custom_with_len(0, &[0x84, 0x80, 0x80, 0x80, 0x00], &body)).err(),
+        None,
+        "a five-byte overlong encoding of 4 is inside the width bound",
+    );
+}
+
+#[test]
+fn test_duplicate_and_out_of_order_sections() {
+    // Controls: the legal order parses, and so does the legal order with each single
+    // optional section added. Without these, a fixture that never worked would make
+    // every rejection below pass for free.
+    let legal = spine(&[1, 2, 3, 4, 7, 10]);
+    assert_eq!(parse(&legal).err(), None, "the legal order must parse");
+    assert!(scan(&legal, &KnownBadHashes::default()).is_ok());
+    let controls: &[(&str, &[u8])] = &[
+        ("table after function", &[1, 3, 4, 7, 10]),
+        ("one global", &[1, 3, 4, 6, 7, 10]),
+        ("one start", &[1, 3, 4, 7, 8, 10]),
+    ];
+    for (label, order) in controls {
+        assert_eq!(
+            parse(&spine(order)).err(),
+            None,
+            "{label} must parse as a control",
+        );
+    }
+
+    // Custom sections are the repeat the format does allow, so the rejections below are
+    // about the standard-section rules and not about seeing any section twice.
+    let mut twice_custom = module(&[], &["f"], &[]);
+    for label in ["a", "b"] {
+        let mut body = Vec::new();
+        name(label, &mut body);
+        section(0, body, &mut twice_custom);
+    }
+    assert_eq!(
+        parse(&twice_custom).err(),
+        None,
+        "custom sections may repeat",
+    );
+
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        // The two shapes #81 names.
+        ("duplicate import section", spine(&[1, 2, 2, 3, 4, 7, 10])),
+        ("export before type", spine(&[7, 1, 3, 4, 10])),
+        // Every other single-occurrence section, repeated in place so the repetition is
+        // the only thing that differs from the control.
+        ("duplicate type section", spine(&[1, 1, 2, 3, 4, 7, 10])),
+        ("duplicate function section", spine(&[1, 2, 3, 3, 4, 7, 10])),
+        ("duplicate table section", spine(&[1, 2, 3, 4, 4, 7, 10])),
+        (
+            "duplicate global section",
+            spine(&[1, 2, 3, 4, 6, 6, 7, 10]),
+        ),
+        ("duplicate export section", spine(&[1, 2, 3, 4, 7, 7, 10])),
+        ("duplicate start section", spine(&[1, 2, 3, 4, 7, 8, 8, 10])),
+        ("duplicate code section", spine(&[1, 2, 3, 4, 7, 10, 10])),
+        // Out of order with no repetition to hide behind.
+        ("export before function", spine(&[1, 7, 3, 4, 10])),
+        ("function before type", spine(&[3, 1])),
+        ("code before function", spine(&[1, 10])),
+        ("import after function", spine(&[1, 3, 2, 4, 7, 10])),
+        ("global after export", spine(&[1, 2, 3, 4, 7, 6, 10])),
+        ("start after code", spine(&[1, 2, 3, 4, 7, 10, 8])),
+        // Both wrong at once, in the position a hand-edited module would put them.
+        (
+            "import repeated at the tail",
+            spine(&[1, 2, 3, 4, 7, 10, 2]),
+        ),
+    ];
+    for (label, bytes) in &cases {
+        assert!(bytes.len() < 128, "{label} is a {}-byte file", bytes.len(),);
+        // A typed error, and the typed error that means "these bytes are not a module":
+        // not a clean result, and not one of the resource-limit variants pretending the
+        // module was well formed but too big (AGENTS.md §3.2, fail loud never fail clean).
+        let err = parse(bytes)
+            .err()
+            .unwrap_or_else(|| panic!("{label} must not parse into a module"));
+        assert_eq!(err, ScanError::Invalid, "{label}");
+        assert_eq!(err.code(), "invalid_wasm", "{label}");
+        assert_eq!(err.to_string(), "invalid_wasm", "{label}");
+        assert_eq!(
+            scan(bytes, &KnownBadHashes::default()).err(),
+            Some(ScanError::Invalid),
+            "{label} via scan",
+        );
+    }
+
+    // A refused module yields no report at all, so a duplicated import table cannot be
+    // half-read and turned into indicators from whichever section came first.
+    for (label, bytes) in [
+        ("duplicate import", spine(&[1, 2, 2, 3, 4, 7, 10])),
+        ("export before type", spine(&[7, 1, 3, 4, 10])),
+    ] {
+        assert!(
+            scan(&bytes, &KnownBadHashes::default()).is_err(),
+            "{label} must not produce indicators",
+        );
+    }
+}
