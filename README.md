@@ -13,6 +13,7 @@ Scan is a Rust library and CLI that inspects deployed Soroban contract bytecode 
 - the contract can replace its own code;
 - it can deploy other contracts;
 - it calls other contracts;
+- it writes its own storage while importing no signature check;
 - it ships no interface spec;
 - it claims an interface version older than anything currently deployed.
 
@@ -35,7 +36,7 @@ The caps are this repo's own (`crates/scan-core/src/limits.rs`), and only four o
 - The `MAX_SPEC_*` caps were set after sampling 61 distinct contract modules across 6,000 testnet ledgers.
 - The env-meta shape and the `S-OLD-SDK` floor come from a separate 73-module sample, described under [Fuzz seeds](#fuzz-seeds).
 
-The other caps are limits chosen for safety, not copied from the network. `MAX_MODULE_BYTES` carries a `TODO(verify)` against the network's maximum contract size. A section over its cap is dropped entirely, never truncated. Two of the seven indicators read a module's own claims instead of measuring it. Every SARIF result is `level: none`, because no Scan output is a determination.
+The other caps are limits chosen for safety, not copied from the network. `MAX_MODULE_BYTES` carries a `TODO(verify)` against the network's maximum contract size. A section over its cap is dropped entirely, never truncated. Two of the nine indicators read a module's own claims instead of measuring it. Every SARIF result is `level: none`, because no Scan output is a determination.
 
 Music: ["Business Moves Vol. 12"](https://www.ende.app) by Sascha Ende, used under CC BY 4.0.
 
@@ -63,18 +64,20 @@ Data flows from Scan to Intel, then through the signed snapshot or API to Guard.
 
 The minimal library is complete. It has:
 - the parser, with resource caps;
-- seven indicators;
+- nine indicators;
 - deterministic `ScanReport` JSON, validated against Intel's pinned schema;
 - the CLI, with SARIF 2.1.0 output (see [Output formats](#output-formats));
 - the [GitHub Action](#github-action);
 - a sandbox image with no network, a read-only filesystem, no capabilities, a syscall allowlist, resource limits and a timeout;
 - fuzz targets for every parser path.
 
-Two of the seven indicators read a module's own claims instead of measuring it:
+Two of the nine indicators read a module's own claims instead of measuring it:
 - `S-OLD-SDK` reports the protocol version a module writes in its `contractenvmetav0` section.
 - `S-SEP41-DEVIATION` fires when a module declares three or more of the ten SEP-41 function names (enough to read as a token claim) and the signatures it declares differ from the interface.
 
 A module without `S-SEP41-DEVIATION` hasn't been shown to conform. A module that declares nothing token-like is never compared, and neither indicator looks at behaviour, events or what the declared types mean. So `NC-SEP41-CONFORMANCE` stays in `not_checked` even when the indicator fires.
+
+`S-NO-AUTH-CHECK` measures the import list rather than a module's own claims, and it is coarse by the same reasoning: a write can be reached through a cross-contract call, and the signature check can live in the contract being called. It is informational, so it never raises a level on its own, and `NC-AUTH-CHECKS` stays in `not_checked` because auth logic itself is not analyzed.
 
 Not built: what AGENTS.md §4 puts outside v1. That includes fuzzy similarity and dynamic analysis, which ADR 0007 approved as Phase 2 scope; their design still needs its own approval, and the work starts after the Phase 1 exit. The GitHub Action is the exception. It was built under written approval dated 2026-12-03, and it is the S-7 CI action, not Repo Guard, which ADR 0003 keeps parked.
 

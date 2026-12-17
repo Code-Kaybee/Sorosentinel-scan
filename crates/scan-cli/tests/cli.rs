@@ -196,3 +196,35 @@ fn a_usage_error_exits_2_and_guesses_nothing() {
         assert!(stderr.starts_with("usage:"), "{args:?} -> {stderr}");
     }
 }
+
+/// Idempotent so a second run inside the same process does not trip over the
+/// link the first one left behind.
+fn symlink(target: &std::path::Path, link: &std::path::Path) {
+    let _ = std::fs::remove_file(link);
+    std::os::unix::fs::symlink(target, link).expect("create symlink");
+}
+
+/// Build systems point `latest.wasm` at the real artifact, so a valid link must
+/// scan the bytes it resolves to and a dangling one must fail exactly like any
+/// other unreadable input rather than inventing an empty module.
+#[test]
+fn test_cli_symlink_handling() {
+    let target = fixture("symlink-target.wasm", EMPTY_MODULE);
+    let linked = scratch_dir().join("symlink-latest.wasm");
+    symlink(&target, &linked);
+
+    let path = linked.to_str().expect("utf-8 path");
+    let via_target = stdout_json(&[target.to_str().expect("utf-8 path")]);
+    let via_link = stdout_json(&[path]);
+    // Every field matches, including `wasm_sha256`: a report that named the
+    // input path, or a link resolved to different bytes, would break this.
+    assert_eq!(via_link, via_target);
+    assert_eq!(via_link["indicators"][0]["code"], "S-NO-SPEC");
+
+    let dangling = scratch_dir().join("symlink-dangling.wasm");
+    symlink(&scratch_dir().join("never-written.wasm"), &dangling);
+    let (code, stdout, stderr) = run(&[dangling.to_str().expect("utf-8 path")], None);
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert_eq!(stderr.trim(), r#"{"error":"unreadable_input"}"#);
+}

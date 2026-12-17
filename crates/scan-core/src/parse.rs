@@ -1,6 +1,8 @@
 //! Validates and parses a core WASM module with size and count caps.
 
-use wasmparser::{Encoding, ExternalKind, Parser, Payload, TypeRef, Validator, WasmFeatures};
+use wasmparser::{
+    Encoding, ExternalKind, Operator, Parser, Payload, TypeRef, Validator, WasmFeatures,
+};
 
 use crate::limits::{
     MAX_CUSTOM_SECTIONS, MAX_ENV_META_BYTES, MAX_ENV_META_SECTIONS, MAX_EXPORTS, MAX_IMPORTS,
@@ -26,6 +28,12 @@ pub struct Module {
     /// Each `contractspecv0` body seen, under the same rule: oversized is
     /// kept as empty, because an unreadable spec must not read as no functions.
     pub spec_bodies: Vec<Vec<u8>>,
+    /// Whether any function body dispatches through a table (`call_indirect` or
+    /// `return_call_indirect`). This is read from the code section, so it is a
+    /// measured property of the bytecode rather than an author claim, and it says
+    /// only that the operator is present: which tables, functions and types take
+    /// part is not resolved.
+    pub has_table_dispatch: bool,
 }
 
 impl Module {
@@ -44,6 +52,9 @@ pub fn parse(bytes: &[u8]) -> Result<Module, ScanError> {
     if bytes.len() > MAX_MODULE_BYTES {
         return Err(ScanError::TooLarge);
     }
+    if is_component(bytes) {
+        return Err(ScanError::NotCoreModule);
+    }
     // TODO(verify): Soroban's exact enabled feature set; default features are a superset.
     Validator::new_with_features(WasmFeatures::default())
         .validate_all(bytes)
@@ -55,11 +66,6 @@ pub fn parse(bytes: &[u8]) -> Result<Module, ScanError> {
             return Err(ScanError::LimitExceeded("sections"));
         }
         match payload.map_err(|_| ScanError::Invalid)? {
-            Payload::Version { encoding, .. } => {
-                if encoding != Encoding::Module {
-                    return Err(ScanError::NotCoreModule);
-                }
-            }
             Payload::ImportSection(reader) => {
                 // into_imports flattens the compact encodings, so no import is skipped.
                 for import in reader.into_imports() {
@@ -105,6 +111,26 @@ pub fn parse(bytes: &[u8]) -> Result<Module, ScanError> {
                 }
                 m.custom_sections.push(name);
             }
+            Payload::CodeSectionEntry(body) => {
+                // Reading the operators is bounded by `MAX_PAYLOADS` (one payload
+                // per function body) and `MAX_MODULE_BYTES` (the whole input), and
+                // stops at the first table dispatch. Only presence is recorded; the
+                // table, type and function targets are not resolved. Both opcodes
+                // dispatch through a table, so checking one would leave the other as
+                // a way to hide the dispatch.
+                let reader = body
+                    .get_operators_reader()
+                    .map_err(|_| ScanError::Invalid)?;
+                for op in reader {
+                    if matches!(
+                        op.map_err(|_| ScanError::Invalid)?,
+                        Operator::CallIndirect { .. } | Operator::ReturnCallIndirect { .. }
+                    ) {
+                        m.has_table_dispatch = true;
+                        break;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -116,4 +142,17 @@ fn bounded(s: &str) -> Result<String, ScanError> {
         return Err(ScanError::LimitExceeded("name_length"));
     }
     Ok(s.to_owned())
+}
+
+/// Whether the header names a component rather than a core module. Only the
+/// header is read: validation would reject both shapes the same way, and an
+/// unsupported format is a different answer than corrupt data.
+fn is_component(bytes: &[u8]) -> bool {
+    matches!(
+        Parser::new(0).parse_all(bytes).next(),
+        Some(Ok(Payload::Version {
+            encoding: Encoding::Component,
+            ..
+        }))
+    )
 }

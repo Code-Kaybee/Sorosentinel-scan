@@ -10,7 +10,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use common::module;
+use common::{Dispatch, module, module_dispatch};
 use scan_core::{KnownBadHashes, scan};
 use serde_json::{Map, Value, json};
 
@@ -283,6 +283,7 @@ fn sample_reports() -> Vec<Value> {
         module(&[("d", "_"), ("d", "0")], &[], &[SPEC]),
         module(&[("d", "_"), ("l", "6"), ("l", "3")], &["a", "b"], &[]),
         module(&[], &[], &[("contractspecv0", &[0xff; 64])]),
+        module_dispatch(&[("d", "_")], Dispatch::CallIndirect),
     ]
     .iter()
     .map(|m| report_json(m, &none))
@@ -304,6 +305,7 @@ fn every_report_validates_against_pinned_schema() {
         .map(|i| i["code"].as_str().unwrap())
         .collect();
     for code in [
+        "S-CALL-INDIRECT",
         "S-CREATES-CONTRACTS",
         "S-CROSS-CALL",
         "S-KNOWN-BAD-HASH",
