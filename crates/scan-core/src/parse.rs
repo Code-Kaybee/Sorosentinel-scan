@@ -5,8 +5,7 @@ use wasmparser::{
 };
 
 use crate::limits::{
-    MAX_CUSTOM_SECTIONS, MAX_ENV_META_BYTES, MAX_ENV_META_SECTIONS, MAX_EXPORTS, MAX_IMPORTS,
-    MAX_MODULE_BYTES, MAX_NAME_BYTES, MAX_PAYLOADS, MAX_SPEC_BYTES, MAX_SPEC_SECTIONS,
+    MAX_ENV_META_BYTES, MAX_ENV_META_SECTIONS, MAX_SPEC_BYTES, MAX_SPEC_SECTIONS, ScanLimits,
 };
 use crate::meta::ENV_META_SECTION;
 use crate::report::ScanError;
@@ -58,7 +57,14 @@ impl Module {
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Module, ScanError> {
-    if bytes.len() > MAX_MODULE_BYTES {
+    parse_with_limits(bytes, &ScanLimits::default())
+}
+
+/// Validates and parses a core WASM module under `limits`, clamped so no cap
+/// can exceed [`ScanLimits::default`].
+pub fn parse_with_limits(bytes: &[u8], limits: &ScanLimits) -> Result<Module, ScanError> {
+    let limits = limits.clamped();
+    if bytes.len() > limits.max_module_bytes {
         return Err(ScanError::TooLarge);
     }
     if is_component(bytes) {
@@ -74,7 +80,7 @@ pub fn parse(bytes: &[u8]) -> Result<Module, ScanError> {
         ..Module::default()
     };
     for (i, payload) in Parser::new(0).parse_all(bytes).enumerate() {
-        if i >= MAX_PAYLOADS {
+        if i >= limits.max_payloads {
             return Err(ScanError::LimitExceeded("sections"));
         }
         let payload = payload.map_err(|_| ScanError::Invalid)?;
@@ -91,11 +97,13 @@ pub fn parse(bytes: &[u8]) -> Result<Module, ScanError> {
                     let import = import.map_err(|_| ScanError::Invalid)?;
                     m.import_count += 1;
                     if matches!(import.ty, TypeRef::Func(_) | TypeRef::FuncExact(_)) {
-                        if m.function_imports.len() >= MAX_IMPORTS {
+                        if m.function_imports.len() >= limits.max_imports {
                             return Err(ScanError::LimitExceeded("imports"));
                         }
-                        m.function_imports
-                            .push((bounded(import.module)?, bounded(import.name)?));
+                        m.function_imports.push((
+                            bounded(import.module, limits.max_name_bytes)?,
+                            bounded(import.name, limits.max_name_bytes)?,
+                        ));
                     }
                 }
             }
@@ -104,18 +112,19 @@ pub fn parse(bytes: &[u8]) -> Result<Module, ScanError> {
                     let export = export.map_err(|_| ScanError::Invalid)?;
                     m.export_count += 1;
                     if export.kind == ExternalKind::Func {
-                        if m.function_exports.len() >= MAX_EXPORTS {
+                        if m.function_exports.len() >= limits.max_exports {
                             return Err(ScanError::LimitExceeded("exports"));
                         }
-                        m.function_exports.push(bounded(export.name)?);
+                        m.function_exports
+                            .push(bounded(export.name, limits.max_name_bytes)?);
                     }
                 }
             }
             Payload::CustomSection(reader) => {
-                if m.custom_sections.len() >= MAX_CUSTOM_SECTIONS {
+                if m.custom_sections.len() >= limits.max_custom_sections {
                     return Err(ScanError::LimitExceeded("custom_sections"));
                 }
-                let name = bounded(reader.name())?;
+                let name = bounded(reader.name(), limits.max_name_bytes)?;
                 if name == ENV_META_SECTION {
                     let data = reader.data();
                     let retain = data.len() <= MAX_ENV_META_BYTES
@@ -158,8 +167,8 @@ pub fn parse(bytes: &[u8]) -> Result<Module, ScanError> {
     Ok(m)
 }
 
-fn bounded(s: &str) -> Result<String, ScanError> {
-    if s.len() > MAX_NAME_BYTES {
+fn bounded(s: &str, max_name_bytes: usize) -> Result<String, ScanError> {
+    if s.len() > max_name_bytes {
         return Err(ScanError::LimitExceeded("name_length"));
     }
     Ok(s.to_owned())

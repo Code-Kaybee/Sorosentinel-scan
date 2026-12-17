@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 
 use crate::RULESET_VERSION;
 use crate::detectors::{SPEC_SECTION, detect};
-use crate::limits::MAX_KNOWN_BAD_HASHES;
-use crate::parse::parse;
+use crate::limits::{MAX_KNOWN_BAD_HASHES, ScanLimits};
+use crate::parse::parse_with_limits;
 
 /// Always reported: what this ruleset does not examine.
 pub const NOT_CHECKED: &[&str] = &[
@@ -121,7 +121,17 @@ impl KnownBadHashes {
 
 /// Scans `bytes`. Deterministic for the same bytes, hash list and RULESET_VERSION.
 pub fn scan(bytes: &[u8], known_bad: &KnownBadHashes) -> Result<ScanReport, ScanError> {
-    let module = parse(bytes)?;
+    scan_with_limits(bytes, known_bad, &ScanLimits::default())
+}
+
+/// Scans `bytes` under caller-supplied `limits`, clamped so no cap can exceed
+/// [`ScanLimits::default`].
+pub fn scan_with_limits(
+    bytes: &[u8],
+    known_bad: &KnownBadHashes,
+    limits: &ScanLimits,
+) -> Result<ScanReport, ScanError> {
+    let module = parse_with_limits(bytes, limits)?;
     let wasm_sha256 = hex(&Sha256::digest(bytes));
     let claim = crate::meta::claim(&module.env_meta_bodies);
     let functions = crate::spec::signatures(&module.spec_bodies);

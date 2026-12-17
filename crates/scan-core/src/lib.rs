@@ -10,8 +10,10 @@ pub mod report;
 pub mod sarif;
 pub mod spec;
 
+pub use limits::ScanLimits;
 pub use report::{
     ClaimedMeta, Indicator, KnownBadHashes, ScanError, ScanMetrics, ScanReport, scan,
+    scan_with_limits,
 };
 pub use sarif::to_sarif;
 

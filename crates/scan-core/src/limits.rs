@@ -31,3 +31,49 @@ pub const MAX_SPEC_STRINGS: u32 = 20_000;
 /// `MAX_ENV_META_SECTIONS`: two sections claiming different signatures cancel
 /// out instead of one being picked.
 pub const MAX_SPEC_SECTIONS: usize = 2;
+
+/// Configurable parser resource limits with safe built-in defaults.
+///
+/// Callers may tighten any limit for testing or sandbox tuning, but limits can
+/// never exceed the built-in defaults: [`ScanLimits::clamped`] enforces the
+/// upper bound on every field, and [`crate::parse::parse_with_limits`] /
+/// [`crate::scan_with_limits`] always apply it before parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanLimits {
+    pub max_module_bytes: usize,
+    pub max_payloads: usize,
+    pub max_custom_sections: usize,
+    pub max_imports: usize,
+    pub max_exports: usize,
+    pub max_name_bytes: usize,
+}
+
+impl Default for ScanLimits {
+    fn default() -> Self {
+        Self {
+            max_module_bytes: MAX_MODULE_BYTES,
+            max_payloads: MAX_PAYLOADS,
+            max_custom_sections: MAX_CUSTOM_SECTIONS,
+            max_imports: MAX_IMPORTS,
+            max_exports: MAX_EXPORTS,
+            max_name_bytes: MAX_NAME_BYTES,
+        }
+    }
+}
+
+impl ScanLimits {
+    /// Returns a copy of `self` with every field clamped to at most the
+    /// corresponding built-in default cap so callers can tighten limits but
+    /// never uncap them.
+    pub fn clamped(self) -> Self {
+        let d = Self::default();
+        Self {
+            max_module_bytes: self.max_module_bytes.min(d.max_module_bytes),
+            max_payloads: self.max_payloads.min(d.max_payloads),
+            max_custom_sections: self.max_custom_sections.min(d.max_custom_sections),
+            max_imports: self.max_imports.min(d.max_imports),
+            max_exports: self.max_exports.min(d.max_exports),
+            max_name_bytes: self.max_name_bytes.min(d.max_name_bytes),
+        }
+    }
+}

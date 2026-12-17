@@ -2673,3 +2673,109 @@ fn test_structural_counts_accuracy() {
         })
     );
 }
+
+#[test]
+fn test_custom_scan_limits() {
+    use scan_core::{ScanLimits, scan_with_limits};
+
+    let hashes = KnownBadHashes::default();
+    let sample = module(
+        &[("l", "6"), ("d", "_")],
+        &["alpha", "beta"],
+        &[SPEC, ("extra1", b"a"), ("extra2", b"b")],
+    );
+
+    // 1. Default ScanLimits matches scan() identically.
+    assert_eq!(
+        scan_with_limits(&sample, &hashes, &ScanLimits::default()).unwrap(),
+        scan(&sample, &hashes).unwrap()
+    );
+
+    // 2. Tighter module size cap triggers TooLarge; exact size passes.
+    let at_size = ScanLimits {
+        max_module_bytes: sample.len(),
+        ..ScanLimits::default()
+    };
+    assert!(scan_with_limits(&sample, &hashes, &at_size).is_ok());
+    let too_small = ScanLimits {
+        max_module_bytes: sample.len() - 1,
+        ..ScanLimits::default()
+    };
+    assert_eq!(
+        scan_with_limits(&sample, &hashes, &too_small),
+        Err(ScanError::TooLarge)
+    );
+
+    // 3. Tighter section/payload count cap triggers LimitExceeded("sections").
+    let tight_payloads = ScanLimits {
+        max_payloads: 3,
+        ..ScanLimits::default()
+    };
+    assert_eq!(
+        scan_with_limits(&sample, &hashes, &tight_payloads),
+        Err(ScanError::LimitExceeded("sections"))
+    );
+
+    // 4. Tighter custom section cap triggers LimitExceeded("custom_sections").
+    let tight_custom = ScanLimits {
+        max_custom_sections: 2,
+        ..ScanLimits::default()
+    };
+    assert_eq!(
+        scan_with_limits(&sample, &hashes, &tight_custom),
+        Err(ScanError::LimitExceeded("custom_sections"))
+    );
+
+    // 5. Tighter import, export, and name length caps trigger cleanly.
+    let tight_imports = ScanLimits {
+        max_imports: 1,
+        ..ScanLimits::default()
+    };
+    assert_eq!(
+        scan_with_limits(&sample, &hashes, &tight_imports),
+        Err(ScanError::LimitExceeded("imports"))
+    );
+
+    let tight_exports = ScanLimits {
+        max_exports: 1,
+        ..ScanLimits::default()
+    };
+    assert_eq!(
+        scan_with_limits(&sample, &hashes, &tight_exports),
+        Err(ScanError::LimitExceeded("exports"))
+    );
+
+    let tight_name = ScanLimits {
+        max_name_bytes: 4,
+        ..ScanLimits::default()
+    };
+    assert_eq!(
+        scan_with_limits(&sample, &hashes, &tight_name),
+        Err(ScanError::LimitExceeded("name_length"))
+    );
+
+    // 6. Callers can never uncap limits above built-in defaults.
+    let uncapped = ScanLimits {
+        max_module_bytes: usize::MAX,
+        max_payloads: usize::MAX,
+        max_custom_sections: usize::MAX,
+        max_imports: usize::MAX,
+        max_exports: usize::MAX,
+        max_name_bytes: usize::MAX,
+    };
+    assert_eq!(uncapped.clamped(), ScanLimits::default());
+
+    let mut oversized = module(&[], &[], &[]);
+    oversized.resize(MAX_MODULE_BYTES + 1, 0);
+    assert_eq!(
+        scan_with_limits(&oversized, &hashes, &uncapped),
+        Err(ScanError::TooLarge)
+    );
+
+    let too_many_custom: Vec<(&str, &[u8])> =
+        (0..=MAX_CUSTOM_SECTIONS).map(|_| ("x", &b""[..])).collect();
+    assert_eq!(
+        scan_with_limits(&module(&[], &[], &too_many_custom), &hashes, &uncapped),
+        Err(ScanError::LimitExceeded("custom_sections"))
+    );
+}
