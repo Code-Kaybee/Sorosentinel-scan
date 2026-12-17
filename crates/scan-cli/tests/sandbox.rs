@@ -139,9 +139,105 @@ fn run_sh_bounds_the_scan_with_a_timeout() {
         .parse()
         .unwrap_or_else(|_| panic!("SCAN_TIMEOUT has no numeric default"));
     assert!(
-        default > 0 && default <= 300,
-        "timeout default is {default}s"
+        default > 0 && default <= 30,
+        "timeout default is {default}s (must be 1..=30)"
     );
+}
+
+/// Dry-run check of timeout enforcement: invalid `SCAN_TIMEOUT` values fail
+/// fast with exit 2, and a hung container is killed on expiry with
+/// `{"error":"timeout"}` on stderr and exit 1.
+#[cfg(unix)]
+#[test]
+fn run_sh_rejects_invalid_timeout_and_kills_hung_container() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let tmp =
+        std::env::temp_dir().join(format!("sorosentinel-sandbox-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let wasm = tmp.join("input.wasm");
+    std::fs::write(&wasm, b"\0asm\x01\0\0\0").unwrap();
+
+    // 1. Invalid SCAN_TIMEOUT values are rejected before launching docker.
+    for bad in ["0", "-1", "abc", "5s"] {
+        let out = Command::new("sh")
+            .arg(script_path())
+            .arg(&wasm)
+            .env("SCAN_TIMEOUT", bad)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "SCAN_TIMEOUT={bad:?} should exit 2, got {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. Fake docker binary: `run` sleeps until `kill` sends SIGKILL to it.
+    let pid_file = tmp.join("run.pid");
+    let kill_log = tmp.join("kill.log");
+    let fake_docker = tmp.join("docker");
+    let fake_script = format!(
+        "#!/bin/sh\n\
+         case \"$1\" in\n\
+           run)\n\
+             echo \"$$\" > '{pid}'\n\
+             exec sleep 30\n\
+             ;;\n\
+           kill)\n\
+             echo \"$2\" >> '{log}'\n\
+             if [ -f '{pid}' ]; then\n\
+               kill -9 \"$(cat '{pid}')\" 2>/dev/null || true\n\
+             fi\n\
+             exit 0\n\
+             ;;\n\
+           rm)\n\
+             exit 0\n\
+             ;;\n\
+         esac\n",
+        pid = pid_file.display(),
+        log = kill_log.display(),
+    );
+    std::fs::write(&fake_docker, fake_script).unwrap();
+    let mut perms = std::fs::metadata(&fake_docker).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_docker, perms).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        tmp.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new("sh")
+        .arg(script_path())
+        .arg(&wasm)
+        .env("PATH", path_env)
+        .env("SCAN_TIMEOUT", "1")
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "timed-out scan must exit 1, stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(r#"{"error":"timeout"}"#),
+        "stderr must report timeout JSON: {stderr}"
+    );
+    let killed = std::fs::read_to_string(&kill_log).unwrap_or_default();
+    assert!(
+        killed.contains("sorosentinel-scan-"),
+        "docker kill was not invoked on the container: {killed:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// The profile is passed by an absolute path built from the script's own

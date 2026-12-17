@@ -34,6 +34,15 @@ pub struct Module {
     /// only that the operator is present: which tables, functions and types take
     /// part is not resolved.
     pub has_table_dispatch: bool,
+    /// Total byte length of the validated WASM input.
+    pub wasm_bytes: usize,
+    /// Total WASM sections in the module (excluding header, end marker, and
+    /// individual code-section function body payloads).
+    pub section_count: usize,
+    /// Total entries in the module's import section (all import kinds).
+    pub import_count: usize,
+    /// Total entries in the module's export section (all export kinds).
+    pub export_count: usize,
 }
 
 impl Module {
@@ -60,16 +69,27 @@ pub fn parse(bytes: &[u8]) -> Result<Module, ScanError> {
         .validate_all(bytes)
         .map_err(|_| ScanError::Invalid)?;
 
-    let mut m = Module::default();
+    let mut m = Module {
+        wasm_bytes: bytes.len(),
+        ..Module::default()
+    };
     for (i, payload) in Parser::new(0).parse_all(bytes).enumerate() {
         if i >= MAX_PAYLOADS {
             return Err(ScanError::LimitExceeded("sections"));
         }
-        match payload.map_err(|_| ScanError::Invalid)? {
+        let payload = payload.map_err(|_| ScanError::Invalid)?;
+        if !matches!(
+            payload,
+            Payload::Version { .. } | Payload::CodeSectionEntry(_) | Payload::End(_)
+        ) {
+            m.section_count += 1;
+        }
+        match payload {
             Payload::ImportSection(reader) => {
                 // into_imports flattens the compact encodings, so no import is skipped.
                 for import in reader.into_imports() {
                     let import = import.map_err(|_| ScanError::Invalid)?;
+                    m.import_count += 1;
                     if matches!(import.ty, TypeRef::Func(_) | TypeRef::FuncExact(_)) {
                         if m.function_imports.len() >= MAX_IMPORTS {
                             return Err(ScanError::LimitExceeded("imports"));
@@ -82,6 +102,7 @@ pub fn parse(bytes: &[u8]) -> Result<Module, ScanError> {
             Payload::ExportSection(reader) => {
                 for export in reader {
                     let export = export.map_err(|_| ScanError::Invalid)?;
+                    m.export_count += 1;
                     if export.kind == ExternalKind::Func {
                         if m.function_exports.len() >= MAX_EXPORTS {
                             return Err(ScanError::LimitExceeded("exports"));

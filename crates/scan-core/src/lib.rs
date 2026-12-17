@@ -10,7 +10,9 @@ pub mod report;
 pub mod sarif;
 pub mod spec;
 
-pub use report::{ClaimedMeta, Indicator, KnownBadHashes, ScanError, ScanReport, scan};
+pub use report::{
+    ClaimedMeta, Indicator, KnownBadHashes, ScanError, ScanMetrics, ScanReport, scan,
+};
 pub use sarif::to_sarif;
 
 /// Stamped into every report. Change it whenever detectors or caps change.

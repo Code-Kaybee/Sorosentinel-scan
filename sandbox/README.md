@@ -9,7 +9,24 @@ the non-root user `65534:65534`. `run.sh` runs one scan with:
 - the syscall allowlist in `seccomp.json`;
 - a non-root user;
 - memory, CPU and PID limits;
-- a timeout.
+- a configurable timeout (`SCAN_TIMEOUT`, default `30` seconds).
+
+## Timeout enforcement
+
+`run.sh` wraps each container invocation in a timeout controlled by
+`SCAN_TIMEOUT` (default `30` seconds, configurable via environment variable):
+
+```sh
+SCAN_TIMEOUT=15 sandbox/run.sh path/to/contract.wasm
+```
+
+- `SCAN_TIMEOUT` must be a positive integer (seconds); invalid or non-positive
+  values fail immediately with exit code `2` before launching a container.
+- If the container does not finish before `SCAN_TIMEOUT` elapses, the watcher
+  kills it with `docker kill`, prints `{"error":"timeout"}` to stderr, and
+  exits `1` (which Intel treats as `unanalyzable`).
+- An `EXIT` trap runs `docker rm -f` on the container name so timed-out or
+  interrupted runs do not leave stopped containers behind.
 
 ## seccomp.json
 

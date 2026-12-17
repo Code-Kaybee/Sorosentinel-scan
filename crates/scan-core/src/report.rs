@@ -39,6 +39,18 @@ pub struct ClaimedMeta {
     pub protocol_version: Option<u32>,
 }
 
+/// Deterministic structural counts of the scanned WASM module for Intel worker
+/// telemetry. Omits wall-clock timings so outputs stay reproducible, and is
+/// skipped when serializing `ScanReport` to preserve the pinned `ScanReport.json`
+/// schema contract.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ScanMetrics {
+    pub wasm_bytes: usize,
+    pub section_count: usize,
+    pub import_count: usize,
+    pub export_count: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ScanReport {
     pub wasm_sha256: String,
@@ -46,6 +58,8 @@ pub struct ScanReport {
     pub indicators: Vec<Indicator>,
     pub not_checked: Vec<&'static str>,
     pub claimed_meta: ClaimedMeta,
+    #[serde(skip)]
+    pub metrics: ScanMetrics,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +141,12 @@ pub fn scan(bytes: &[u8], known_bad: &KnownBadHashes) -> Result<ScanReport, Scan
         ruleset_version: RULESET_VERSION,
         indicators,
         not_checked: NOT_CHECKED.to_vec(),
+        metrics: ScanMetrics {
+            wasm_bytes: module.wasm_bytes,
+            section_count: module.section_count,
+            import_count: module.import_count,
+            export_count: module.export_count,
+        },
     })
 }
 

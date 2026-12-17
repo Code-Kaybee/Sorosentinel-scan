@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Dispatch, leb, module, module_dispatch, name, section};
+use common::{Dispatch, leb, module, module_dispatch, name, realistic_200kb_module, section};
 use scan_core::limits::{
     MAX_CUSTOM_SECTIONS, MAX_ENV_META_BYTES, MAX_ENV_META_SECTIONS, MAX_MODULE_BYTES,
     MAX_SPEC_BYTES, MAX_SPEC_SECTIONS,
@@ -2565,4 +2565,111 @@ fn test_duplicate_and_out_of_order_sections() {
             "{label} must not produce indicators",
         );
     }
+}
+
+#[test]
+fn test_realistic_200kb_wasm_scan() {
+    let wasm = realistic_200kb_module();
+    assert!(
+        (195_000..=215_000).contains(&wasm.len()),
+        "expected ~200KB fixture, got {} bytes",
+        wasm.len()
+    );
+    // Generator must be deterministic across invocations.
+    assert_eq!(wasm, realistic_200kb_module());
+
+    let hashes = KnownBadHashes::default();
+    let report = scan(&wasm, &hashes).expect("realistic 200KB module must scan cleanly");
+    assert!(report.claimed_meta.spec_present);
+    assert_eq!(report.claimed_meta.protocol_version, Some(23));
+    assert_eq!(
+        report.indicators.iter().map(|i| i.code).collect::<Vec<_>>(),
+        ["S-CROSS-CALL"]
+    );
+    assert_eq!(report.not_checked, NOT_CHECKED.to_vec());
+    assert_eq!(report, scan(&wasm, &hashes).unwrap());
+
+    // Measure scan latency over 5 runs after warmup; target is <100ms in release.
+    let fastest = (0..5)
+        .map(|_| {
+            let start = std::time::Instant::now();
+            let _ = scan(&wasm, &hashes).unwrap();
+            start.elapsed()
+        })
+        .min()
+        .unwrap();
+
+    #[cfg(not(debug_assertions))]
+    assert!(
+        fastest < std::time::Duration::from_millis(100),
+        "release scan of ~200KB WASM took {fastest:?} (budget: <100ms)"
+    );
+    #[cfg(debug_assertions)]
+    assert!(
+        fastest < std::time::Duration::from_secs(2),
+        "debug scan of ~200KB WASM took {fastest:?} (budget: <2s)"
+    );
+}
+
+#[test]
+fn test_structural_counts_accuracy() {
+    let hashes = KnownBadHashes::default();
+
+    // 1. Minimal 8-byte empty module: 0 sections, 0 imports, 0 exports.
+    let empty = b"\0asm\x01\0\0\0";
+    let r_empty = scan(empty, &hashes).unwrap();
+    assert_eq!(r_empty.metrics.wasm_bytes, 8);
+    assert_eq!(r_empty.metrics.section_count, 0);
+    assert_eq!(r_empty.metrics.import_count, 0);
+    assert_eq!(r_empty.metrics.export_count, 0);
+
+    // 2. Standard module with 2 imports, 3 exports, 2 custom sections:
+    // Type + Import + Function + Export + Code + 2 Custom = 7 sections.
+    let bytes = module(
+        &[("l", "6"), ("d", "_")],
+        &["f", "g", "h"],
+        &[SPEC, ("other", b"hi")],
+    );
+    let r_std = scan(&bytes, &hashes).unwrap();
+    assert_eq!(r_std.metrics.wasm_bytes, bytes.len());
+    assert_eq!(r_std.metrics.section_count, 7);
+    assert_eq!(r_std.metrics.import_count, 2);
+    assert_eq!(r_std.metrics.export_count, 3);
+    assert_eq!(r_std.metrics, scan(&bytes, &hashes).unwrap().metrics);
+
+    // 3. Realistic ~200KB module with memory export in addition to function exports:
+    // Type + Import + Function + Memory + Export + Code + Data + 2 Custom = 9 sections,
+    // 6 imports, 13 exports (12 funcs + 1 memory).
+    let realistic = realistic_200kb_module();
+    let r_real = scan(&realistic, &hashes).unwrap();
+    assert_eq!(r_real.metrics.wasm_bytes, realistic.len());
+    assert_eq!(r_real.metrics.section_count, 9);
+    assert_eq!(r_real.metrics.import_count, 6);
+    assert_eq!(r_real.metrics.export_count, 13);
+
+    // 4. Metrics are skipped from ScanReport JSON (preserving the pinned schema)
+    // and serialize cleanly on their own with deterministic integer fields.
+    let report_json = serde_json::to_string(&r_std).unwrap();
+    for key in [
+        "metrics",
+        "wasm_bytes",
+        "section_count",
+        "import_count",
+        "export_count",
+    ] {
+        assert!(
+            !report_json.contains(key),
+            "ScanReport JSON must not emit {key}: {report_json}"
+        );
+    }
+    let metrics_val = serde_json::to_value(r_std.metrics).unwrap();
+    assert_eq!(
+        metrics_val,
+        serde_json::json!({
+            "wasm_bytes": bytes.len(),
+            "section_count": 7,
+            "import_count": 2,
+            "export_count": 3,
+        })
+    );
 }

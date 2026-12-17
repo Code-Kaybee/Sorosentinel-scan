@@ -12,6 +12,17 @@ IMAGE="${SCAN_IMAGE:-sorosentinel-scan}"
 TIMEOUT="${SCAN_TIMEOUT:-30}"
 SECCOMP="$(cd "$(dirname "$0")" && pwd)/seccomp.json"
 
+case "$TIMEOUT" in
+  ''|*[!0-9]*)
+    echo "error: SCAN_TIMEOUT must be a positive integer (seconds): $TIMEOUT" >&2
+    exit 2
+    ;;
+esac
+if [ "$TIMEOUT" -le 0 ]; then
+  echo "error: SCAN_TIMEOUT must be a positive integer (seconds): $TIMEOUT" >&2
+  exit 2
+fi
+
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
   echo "usage: $0 <file.wasm> [known-bad-hashes-file]" >&2
   exit 2
@@ -46,6 +57,8 @@ else
   set -- "$@" "$IMAGE" -
 fi
 
+# Invoked indirectly via EXIT trap below.
+# shellcheck disable=SC2329
 cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 

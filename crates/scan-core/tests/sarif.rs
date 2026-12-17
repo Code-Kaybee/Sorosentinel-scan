@@ -10,7 +10,9 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::module;
-use scan_core::{Indicator, KnownBadHashes, RULESET_VERSION, ScanReport, scan, to_sarif};
+use scan_core::{
+    Indicator, KnownBadHashes, RULESET_VERSION, ScanMetrics, ScanReport, scan, to_sarif,
+};
 use serde_json::Value;
 
 const SPEC: (&str, &[u8]) = ("contractspecv0", b"");
@@ -175,6 +177,7 @@ fn a_fact_becomes_key_equals_value_and_nothing_else() {
         }],
         not_checked: vec![],
         claimed_meta: scan_bytes(&module(&[], &[], &[SPEC])).claimed_meta,
+        metrics: ScanMetrics::default(),
     };
     let results = results(&report);
     assert_eq!(results.len(), 1);

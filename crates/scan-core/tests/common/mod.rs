@@ -133,3 +133,98 @@ pub fn module_dispatch(imports: &[(&str, &str)], dispatch: Dispatch) -> Vec<u8> 
     section(0, spec, &mut m);
     m
 }
+
+/// Builds a deterministic ~200 KiB valid Soroban-shaped core WASM module in
+/// memory (no binary fixture committed). Includes host imports, 24 local
+/// functions (~48 KiB of valid instructions), linear memory + ~152 KiB data
+/// segment, `contractenvmetav0` (protocol 23), and `contractspecv0`.
+pub fn realistic_200kb_module() -> Vec<u8> {
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+
+    // 1. Type section: one type `() -> ()`.
+    section(1, vec![1, 0x60, 0, 0], &mut m);
+
+    // 2. Import section: 6 Soroban host function imports.
+    let imports = [
+        ("l", "0"),
+        ("l", "_"),
+        ("a", "0"),
+        ("d", "_"),
+        ("x", "0"),
+        ("x", "1"),
+    ];
+    let mut imp = Vec::new();
+    leb(imports.len() as u32, &mut imp);
+    for (mod_name, field_name) in imports {
+        name(mod_name, &mut imp);
+        name(field_name, &mut imp);
+        imp.extend([0x00, 0x00]); // func, type 0
+    }
+    section(2, imp, &mut m);
+
+    // 3. Function section: 24 local functions of type 0.
+    let local_funcs: usize = 24;
+    let mut funcs = Vec::new();
+    leb(local_funcs as u32, &mut funcs);
+    funcs.extend(std::iter::repeat_n(0u8, local_funcs));
+    section(3, funcs, &mut m);
+
+    // 4. Memory section: 1 memory, min 4 pages (256 KiB).
+    section(5, vec![1, 0x00, 0x04], &mut m);
+
+    // 5. Export section: 12 exported functions + exported linear memory (13 total).
+    let exported_funcs: usize = 12;
+    let mut ex = Vec::new();
+    leb((exported_funcs + 1) as u32, &mut ex);
+    for i in 0..exported_funcs {
+        name(&format!("fn_{i}"), &mut ex);
+        ex.push(0x00); // func
+        leb((imports.len() + i) as u32, &mut ex);
+    }
+    name("memory", &mut ex);
+    ex.extend([0x02, 0x00]); // memory index 0
+    section(7, ex, &mut m);
+
+    // 6. Code section: 24 valid bodies (~2 KiB each, ~48 KiB total).
+    // Each body repeats `i32.const 1; drop` (3 bytes) 680 times + locals + end.
+    let mut code = Vec::new();
+    leb(local_funcs as u32, &mut code);
+    let mut body = Vec::with_capacity(1 + 680 * 3 + 1);
+    body.push(0x00); // 0 local decls
+    for _ in 0..680 {
+        body.extend([0x41, 0x01, 0x1a]); // i32.const 1; drop
+    }
+    body.push(0x0b); // end
+    for _ in 0..local_funcs {
+        leb(body.len() as u32, &mut code);
+        code.extend_from_slice(&body);
+    }
+    section(10, code, &mut m);
+
+    // 7. Data section: 1 active segment at offset 0 with 155_000 deterministic bytes.
+    let data_len: usize = 155_000;
+    let mut data_sec = Vec::with_capacity(data_len + 16);
+    leb(1, &mut data_sec); // 1 data segment
+    data_sec.push(0x00); // active, memory 0
+    data_sec.extend([0x41, 0x00, 0x0b]); // i32.const 0; end
+    leb(data_len as u32, &mut data_sec);
+    for i in 0..data_len {
+        data_sec.push(((i.wrapping_mul(31).wrapping_add(7)) & 0xff) as u8);
+    }
+    section(11, data_sec, &mut m);
+
+    // 8. Custom section: contractenvmetav0 (protocol 23, pre_release 0).
+    let mut env_meta = Vec::new();
+    name(scan_core::meta::ENV_META_SECTION, &mut env_meta);
+    for word in [0u32, 23, 0] {
+        env_meta.extend(word.to_be_bytes());
+    }
+    section(0, env_meta, &mut m);
+
+    // 9. Custom section: contractspecv0.
+    let mut spec = Vec::new();
+    name(scan_core::detectors::SPEC_SECTION, &mut spec);
+    section(0, spec, &mut m);
+
+    m
+}

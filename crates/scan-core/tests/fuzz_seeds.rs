@@ -6,7 +6,7 @@
 mod common;
 
 use common::{module, name, section};
-use scan_core::{KnownBadHashes, ScanError, scan};
+use scan_core::{KnownBadHashes, ScanError, meta, parse, scan, spec};
 
 fn valid_seeds() -> Vec<(&'static str, Vec<u8>)> {
     let header = b"\0asm\x01\0\0\0".to_vec();
@@ -60,6 +60,108 @@ fn hostile_seeds() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+/// Minimal adversarial WASM modules carrying malformed XDR inside
+/// `contractenvmetav0` and `contractspecv0` custom sections. Each seed is well
+/// under 512 bytes so every CI fuzz replay exercises the XDR parsers on them.
+fn malformed_xdr_seeds() -> Vec<(&'static str, Vec<u8>)> {
+    let env_entry = |kind: u32, protocol: u32, pre_release: u32| -> Vec<u8> {
+        [kind, protocol, pre_release]
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect()
+    };
+
+    // 1. Truncated contractenvmetav0 (11 bytes instead of 12).
+    let truncated_meta = env_entry(0, 23, 0)[..11].to_vec();
+
+    // 2. Unknown union discriminant in contractenvmetav0 (kind = 99).
+    let unknown_meta_arm = env_entry(99, 23, 0);
+
+    // 3. Valid 12-byte contractenvmetav0 with 4 trailing garbage bytes.
+    let mut trailing_meta = env_entry(0, 23, 0);
+    trailing_meta.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+
+    // 4. Duplicate contractenvmetav0 sections claiming different protocols.
+    let meta_p23 = env_entry(0, 23, 0);
+    let meta_p29 = env_entry(0, 29, 0);
+
+    // 5. Unknown SCSpecEntry discriminant in contractspecv0.
+    let unknown_spec_kind = 255u32.to_be_bytes().to_vec();
+
+    // 6. SCSpecFunctionV0 claiming u32::MAX inputs in a tiny body.
+    let mut huge_spec_array = Vec::new();
+    huge_spec_array.extend(0u32.to_be_bytes()); // ENTRY_FUNCTION
+    huge_spec_array.extend(0u32.to_be_bytes()); // empty doc
+    huge_spec_array.extend(1u32.to_be_bytes()); // name len = 1
+    huge_spec_array.extend_from_slice(b"f\0\0\0"); // padded name
+    huge_spec_array.extend(u32::MAX.to_be_bytes()); // hostile input count
+
+    // 7. SCSpecFunctionV0 with Option<Option<...>> nested past MAX_SPEC_DEPTH (16).
+    let mut deep_spec_type = Vec::new();
+    deep_spec_type.extend(0u32.to_be_bytes()); // ENTRY_FUNCTION
+    deep_spec_type.extend(0u32.to_be_bytes()); // empty doc
+    deep_spec_type.extend(1u32.to_be_bytes()); // name len = 1
+    deep_spec_type.extend_from_slice(b"f\0\0\0");
+    deep_spec_type.extend(1u32.to_be_bytes()); // 1 input
+    deep_spec_type.extend(0u32.to_be_bytes()); // input doc
+    deep_spec_type.extend(1u32.to_be_bytes()); // input name len = 1
+    deep_spec_type.extend_from_slice(b"x\0\0\0");
+    for _ in 0..20 {
+        deep_spec_type.extend(1000u32.to_be_bytes()); // SC_SPEC_TYPE_OPTION
+    }
+    deep_spec_type.extend(4u32.to_be_bytes()); // U32 leaf
+    deep_spec_type.extend(0u32.to_be_bytes()); // 0 outputs
+
+    // 8. SCSpecFunctionV0 with invalid UTF-8 in function name and missing pad.
+    let mut bad_utf8_spec = Vec::new();
+    bad_utf8_spec.extend(0u32.to_be_bytes()); // ENTRY_FUNCTION
+    bad_utf8_spec.extend(0u32.to_be_bytes()); // empty doc
+    bad_utf8_spec.extend(2u32.to_be_bytes()); // name len = 2
+    bad_utf8_spec.extend_from_slice(&[0xff, 0xfe]); // invalid UTF-8, truncated pad
+
+    vec![
+        (
+            "env_meta_truncated",
+            module(&[], &["f"], &[("contractenvmetav0", &truncated_meta)]),
+        ),
+        (
+            "env_meta_unknown_arm",
+            module(&[], &["f"], &[("contractenvmetav0", &unknown_meta_arm)]),
+        ),
+        (
+            "env_meta_trailing_bytes",
+            module(&[], &["f"], &[("contractenvmetav0", &trailing_meta)]),
+        ),
+        (
+            "env_meta_duplicate_sections",
+            module(
+                &[],
+                &["f"],
+                &[
+                    ("contractenvmetav0", &meta_p23),
+                    ("contractenvmetav0", &meta_p29),
+                ],
+            ),
+        ),
+        (
+            "spec_unknown_entry_kind",
+            module(&[], &["f"], &[("contractspecv0", &unknown_spec_kind)]),
+        ),
+        (
+            "spec_huge_array_count",
+            module(&[], &["f"], &[("contractspecv0", &huge_spec_array)]),
+        ),
+        (
+            "spec_deep_type_nesting",
+            module(&[], &["f"], &[("contractspecv0", &deep_spec_type)]),
+        ),
+        (
+            "spec_invalid_utf8_name",
+            module(&[], &["f"], &[("contractspecv0", &bad_utf8_spec)]),
+        ),
+    ]
+}
+
 #[test]
 fn fuzz_seeds_scan_and_are_written_on_request() {
     let valid = valid_seeds();
@@ -89,10 +191,54 @@ fn fuzz_seeds_scan_and_are_written_on_request() {
         );
     }
 
+    let malformed_xdr = malformed_xdr_seeds();
+    assert!(
+        malformed_xdr.len() >= 5,
+        "only {} malformed XDR seeds",
+        malformed_xdr.len()
+    );
+    for (seed, bytes) in &malformed_xdr {
+        assert!(
+            bytes.len() < 512,
+            "malformed XDR seed {seed} is {} bytes",
+            bytes.len()
+        );
+        let parsed =
+            parse::parse(bytes).unwrap_or_else(|e| panic!("seed {seed} failed parse: {e}"));
+        assert_eq!(
+            meta::claim(&parsed.env_meta_bodies),
+            None,
+            "malformed XDR seed {seed} must not yield an env_meta claim"
+        );
+        assert_eq!(
+            spec::signatures(&parsed.spec_bodies),
+            None,
+            "malformed XDR seed {seed} must not yield spec signatures"
+        );
+        let report = scan(bytes, &KnownBadHashes::default())
+            .unwrap_or_else(|e| panic!("malformed XDR seed {seed} failed scan: {e}"));
+        assert_eq!(
+            report.claimed_meta.protocol_version, None,
+            "malformed XDR seed {seed} must not claim a protocol version"
+        );
+        assert!(
+            !report
+                .indicators
+                .iter()
+                .any(|i| i.code == "S-OLD-SDK" || i.code == "S-SEP41-DEVIATION"),
+            "malformed XDR seed {seed} emitted unexpected claim indicator: {:?}",
+            report.indicators
+        );
+    }
+
     if let Some(dir) = std::env::var_os("SCAN_FUZZ_SEEDS_DIR") {
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).unwrap();
-        for (seed, bytes) in valid.iter().chain(hostile.iter()) {
+        for (seed, bytes) in valid
+            .iter()
+            .chain(hostile.iter())
+            .chain(malformed_xdr.iter())
+        {
             std::fs::write(dir.join(format!("{seed}.wasm")), bytes).unwrap();
         }
     }
