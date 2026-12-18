@@ -534,3 +534,45 @@ fn facts_never_carry_a_name_that_is_not_an_interface_name() {
     assert!(!joined.contains("__constructor"), "{joined}");
     assert!(!joined.contains("withdraw"), "{joined}");
 }
+
+#[test]
+fn test_contract_event_import_extraction() {
+    let spec = conforming_token();
+
+    // Conforming SEP-41 contract importing `context.contract_event` ("x", "1")
+    // emits no event-missing indicator.
+    let with_event = scan(
+        &module(&[("x", "1")], &[], &[(SPEC, &spec)]),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    assert!(
+        with_event.indicators.is_empty(),
+        "expected no indicators when contract_event is imported: {:?}",
+        with_event.indicators
+    );
+
+    // Conforming SEP-41 contract without `context.contract_event` surfaces
+    // `S-SEP41-NO-EVENTS` informationally.
+    let without_event = report_of(&spec);
+    let no_events = without_event
+        .indicators
+        .iter()
+        .find(|i| i.code == "S-SEP41-NO-EVENTS")
+        .expect("S-SEP41-NO-EVENTS should be emitted when contract_event is absent");
+    assert!(no_events.informational);
+    assert_eq!(no_events.facts["missing_import"], "context.contract_event");
+
+    // A non-SEP-41 contract without `context.contract_event` does not emit it.
+    let non_token = scan(
+        &module(&[], &["ping"], &[(SPEC, b"")]),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    assert!(
+        !non_token
+            .indicators
+            .iter()
+            .any(|i| i.code == "S-SEP41-NO-EVENTS")
+    );
+}

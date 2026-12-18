@@ -367,6 +367,16 @@ impl Reader<'_> {
     }
 }
 
+/// Whether the module declares enough SEP-41 interface names to be treated
+/// as claiming to be a token.
+pub fn is_token_like(functions: &[FunctionSig]) -> bool {
+    SEP41
+        .iter()
+        .filter(|(name, _, _)| functions.iter().any(|f| f.name == *name))
+        .count()
+        >= TOKEN_LIKE_MIN_NAMES
+}
+
 /// Compares a claimed function list with `SEP41`. `None` means the module does
 /// not read as a token claim, so there is nothing to compare and nothing to
 /// report; it is not a statement that it conforms.

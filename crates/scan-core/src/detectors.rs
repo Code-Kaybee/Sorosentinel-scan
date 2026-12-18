@@ -9,12 +9,19 @@
 //!   ledger.create_asset_contract             = ("l", "4")
 //!   ledger.upload_wasm                       = ("l", "5")
 //!   ledger.put_contract_data                 = ("l", "_")
+//!   ledger.has_contract_data                 = ("l", "0")
+//!   ledger.get_contract_data                 = ("l", "1")
 //!   ledger.del_contract_data                 = ("l", "2")
 //!   address.require_auth                     = ("a", "0")
 //!   address.require_auth_for_args            = ("a", "_")
 //!   address.authorize_as_curr_contract       = ("a", "3")
 //!   call.call                                = ("d", "_")
 //!   call.try_call                            = ("d", "0")
+//!   context.contract_event                   = ("x", "1")
+//!   prng.prng_reseed                         = ("p", "_")
+//!   prng.prng_bytes_new                      = ("p", "0")
+//!   prng.prng_u64_in_inclusive_range         = ("p", "1")
+//!   prng.prng_vec_shuffle                    = ("p", "2")
 //! `create_asset_contract` is the host function that deploys a Stellar Asset
 //! Contract. The name `deploy_asset_contract` does not exist in any vendored
 //! env.json (22.1.3 through 30.0.0), so nothing is detected under it.
@@ -29,6 +36,11 @@
 //! `S-CALL-INDIRECT` is not an import: it is a table dispatch — the `0x11`
 //! `call_indirect` or the `0x13` `return_call_indirect` operator — found in a
 //! function body by `crate::parse`.
+//!
+//! Import-table indicators reflect declared imports (the static import surface)
+//! rather than dynamic call reachability: a declared-but-uncalled host import
+//! still emits its indicator, and call-reachability limits are disclosed in
+//! `not_checked[]` (`NC-RUNTIME-BEHAVIOR`).
 
 use std::collections::BTreeMap;
 
@@ -53,11 +65,65 @@ const CREATE_CONTRACT_WITH_CONSTRUCTOR: (&str, &str) = ("l", "e");
 const CREATE_ASSET_CONTRACT: (&str, &str) = ("l", "4");
 const UPLOAD_WASM: (&str, &str) = ("l", "5");
 const PUT_CONTRACT_DATA: (&str, &str) = ("l", "_");
+const HAS_CONTRACT_DATA: (&str, &str) = ("l", "0");
+const GET_CONTRACT_DATA: (&str, &str) = ("l", "1");
 const DEL_CONTRACT_DATA: (&str, &str) = ("l", "2");
 const REQUIRE_AUTH: (&str, &str) = ("a", "0");
 const REQUIRE_AUTH_FOR_ARGS: (&str, &str) = ("a", "_");
+const AUTHORIZE_AS_CURR_CONTRACT: (&str, &str) = ("a", "3");
 const CALL: (&str, &str) = ("d", "_");
 const TRY_CALL: (&str, &str) = ("d", "0");
+const CONTRACT_EVENT: (&str, &str) = ("x", "1");
+const PRNG_RESEED: (&str, &str) = ("p", "_");
+const PRNG_BYTES_NEW: (&str, &str) = ("p", "0");
+const PRNG_U64_IN_INCLUSIVE_RANGE: (&str, &str) = ("p", "1");
+const PRNG_VEC_SHUFFLE: (&str, &str) = ("p", "2");
+
+/// Known Soroban host-function compact `(module, field)` codes mapped to
+/// canonical `<module>.<function>` names, verified against
+/// `soroban-env-common/env.json` at `rs-soroban-env` v30.0.0.
+pub const HOST_IMPORTS: &[((&str, &str), &str)] = &[
+    (PUT_CONTRACT_DATA, "ledger.put_contract_data"),
+    (HAS_CONTRACT_DATA, "ledger.has_contract_data"),
+    (GET_CONTRACT_DATA, "ledger.get_contract_data"),
+    (DEL_CONTRACT_DATA, "ledger.del_contract_data"),
+    (CREATE_CONTRACT, "ledger.create_contract"),
+    (CREATE_ASSET_CONTRACT, "ledger.create_asset_contract"),
+    (UPLOAD_WASM, "ledger.upload_wasm"),
+    (
+        UPDATE_CURRENT_CONTRACT_WASM,
+        "ledger.update_current_contract_wasm",
+    ),
+    (
+        CREATE_CONTRACT_WITH_CONSTRUCTOR,
+        "ledger.create_contract_with_constructor",
+    ),
+    (REQUIRE_AUTH_FOR_ARGS, "address.require_auth_for_args"),
+    (REQUIRE_AUTH, "address.require_auth"),
+    (
+        AUTHORIZE_AS_CURR_CONTRACT,
+        "address.authorize_as_curr_contract",
+    ),
+    (CALL, "call.call"),
+    (TRY_CALL, "call.try_call"),
+    (CONTRACT_EVENT, "context.contract_event"),
+    (PRNG_RESEED, "prng.prng_reseed"),
+    (PRNG_BYTES_NEW, "prng.prng_bytes_new"),
+    (
+        PRNG_U64_IN_INCLUSIVE_RANGE,
+        "prng.prng_u64_in_inclusive_range",
+    ),
+    (PRNG_VEC_SHUFFLE, "prng.prng_vec_shuffle"),
+];
+
+/// Resolves a compact Soroban WASM `(module, field)` import pair to its
+/// canonical `<module>.<function>` host-function name, or `None` if unmapped.
+pub fn host_import_name(module: &str, name: &str) -> Option<&'static str> {
+    HOST_IMPORTS
+        .iter()
+        .find(|((m, n), _)| *m == module && *n == name)
+        .map(|(_, canonical)| *canonical)
+}
 
 /// Host functions that write the contract's own storage, each with the name
 /// reported as evidence. A delete is a write: it changes stored state.
@@ -66,13 +132,28 @@ const STORAGE_WRITES: [(&str, (&str, &str)); 2] = [
     ("ledger.del_contract_data", DEL_CONTRACT_DATA),
 ];
 
+/// Soroban host PRNG imports, each with the canonical name reported as evidence.
+const PRNG_IMPORTS: [(&str, (&str, &str)); 4] = [
+    ("prng.prng_reseed", PRNG_RESEED),
+    ("prng.prng_bytes_new", PRNG_BYTES_NEW),
+    (
+        "prng.prng_u64_in_inclusive_range",
+        PRNG_U64_IN_INCLUSIVE_RANGE,
+    ),
+    ("prng.prng_vec_shuffle", PRNG_VEC_SHUFFLE),
+];
+
 /// Runs every detector. Output is sorted by code, so it is deterministic.
 /// `claim` is what the module says about its own interface version, if anything.
+/// Import-based indicators reflect declared imports (static surface); whether
+/// an import is reachable at runtime is not analyzed and is disclosed via
+/// `NC-RUNTIME-BEHAVIOR` in `not_checked[]`.
 pub fn detect(
     m: &Module,
     known_bad: bool,
     claim: Option<EnvMetaClaim>,
     sep41: Option<&Sep41Claim>,
+    token_like: bool,
 ) -> Vec<Indicator> {
     let mut out = Vec::new();
     let has = |(module, name): (&str, &str)| m.imports(module, name);
@@ -137,8 +218,34 @@ pub fn detect(
             facts,
         });
     }
+    let prng: Vec<&str> = PRNG_IMPORTS
+        .iter()
+        .filter(|(_, import)| has(*import))
+        .map(|(name, _)| *name)
+        .collect();
+    if !prng.is_empty() {
+        let mut facts = BTreeMap::new();
+        facts.insert("prng_imports".to_owned(), prng.join(","));
+        out.push(Indicator {
+            code: "S-USES-PRNG",
+            informational: true,
+            facts,
+        });
+    }
     if let Some(claim) = sep41 {
         out.push(sep41_indicator(claim));
+    }
+    if token_like && !has(CONTRACT_EVENT) {
+        let mut facts = BTreeMap::new();
+        facts.insert(
+            "missing_import".to_owned(),
+            "context.contract_event".to_owned(),
+        );
+        out.push(Indicator {
+            code: "S-SEP41-NO-EVENTS",
+            informational: true,
+            facts,
+        });
     }
     if known_bad {
         out.push(Indicator {

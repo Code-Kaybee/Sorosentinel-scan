@@ -783,7 +783,7 @@ fn test_indicator_descriptions_pass_blocklist() {
     // Fixture 1: import, no-spec, old-sdk and known-bad-hash indicators.
     let old_claim = env_meta(0, 20, 0);
     let bytes_a = module(
-        &[("l", "6"), ("l", "3"), ("d", "_")],
+        &[("l", "6"), ("l", "3"), ("d", "_"), ("p", "1")],
         &["f"],
         &[(ENVMETA, old_claim.as_slice())],
     );
@@ -840,7 +840,9 @@ fn test_indicator_descriptions_pass_blocklist() {
             "S-NO-SPEC",
             "S-OLD-SDK",
             "S-SEP41-DEVIATION",
+            "S-SEP41-NO-EVENTS",
             "S-UPGRADEABLE",
+            "S-USES-PRNG",
         ]
     );
 }
@@ -1707,7 +1709,7 @@ fn test_empty_custom_sections() {
         .collect();
     assert_eq!(
         codes(&module(&[], &["f"], &[("contractspecv0", &tokenish)])),
-        ["S-SEP41-DEVIATION"],
+        ["S-SEP41-DEVIATION", "S-SEP41-NO-EVENTS"],
     );
     assert!(codes(&module(&[], &["f"], &[SPEC])).is_empty());
 }
@@ -2778,4 +2780,107 @@ fn test_custom_scan_limits() {
         scan_with_limits(&module(&[], &[], &too_many_custom), &hashes, &uncapped),
         Err(ScanError::LimitExceeded("custom_sections"))
     );
+}
+
+#[test]
+fn test_prng_import_extraction() {
+    // Codes verified against soroban-env-common/env.json at rs-soroban-env v30.0.0.
+    let prng_cases = [
+        (("p", "_"), "prng.prng_reseed"),
+        (("p", "0"), "prng.prng_bytes_new"),
+        (("p", "1"), "prng.prng_u64_in_inclusive_range"),
+        (("p", "2"), "prng.prng_vec_shuffle"),
+    ];
+    for (import, expected_name) in prng_cases {
+        let r = scan(
+            &module(&[import], &["roll"], &[SPEC]),
+            &KnownBadHashes::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            r.indicators.iter().map(|i| i.code).collect::<Vec<_>>(),
+            ["S-USES-PRNG"],
+            "{expected_name}"
+        );
+        let ind = &r.indicators[0];
+        assert!(ind.informational, "never raises a level alone");
+        assert_eq!(ind.facts["prng_imports"], expected_name);
+    }
+
+    // Multiple PRNG imports emit one deduplicated informational indicator.
+    let all_imports: Vec<(&str, &str)> = prng_cases.iter().map(|(imp, _)| *imp).collect();
+    let r = scan(
+        &module(&all_imports, &["roll"], &[SPEC]),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    assert_eq!(r.indicators.len(), 1);
+    assert_eq!(r.indicators[0].code, "S-USES-PRNG");
+    assert_eq!(
+        r.indicators[0].facts["prng_imports"],
+        "prng.prng_reseed,prng.prng_bytes_new,prng.prng_u64_in_inclusive_range,prng.prng_vec_shuffle"
+    );
+
+    // Negative fixtures: non-PRNG imports, unmapped PRNG codes, and no-import modules.
+    for import in [("x", "1"), ("l", "0"), ("p", "3"), ("q", "1"), ("p", "01")] {
+        let got = codes(&module(&[import], &["roll"], &[SPEC]));
+        assert!(
+            !got.contains(&"S-USES-PRNG"),
+            "{import:?} must not emit S-USES-PRNG: {got:?}"
+        );
+    }
+    assert!(codes(&module(&[], &["roll"], &[SPEC])).is_empty());
+}
+
+#[test]
+fn test_declared_uncalled_import_behavior() {
+    // Module declares `ledger.update_current_contract_wasm` ("l", "6") in its
+    // import section, while its only exported function body returns immediately
+    // without calling import index 0.
+    let bytes = module(&[("l", "6")], &["noop"], &[SPEC]);
+    let report = scan(&bytes, &KnownBadHashes::default()).unwrap();
+
+    assert_eq!(
+        report.indicators.iter().map(|i| i.code).collect::<Vec<_>>(),
+        ["S-UPGRADEABLE"]
+    );
+    assert!(report.indicators[0].informational);
+    assert_eq!(report.not_checked, NOT_CHECKED.to_vec());
+    assert!(report.not_checked.contains(&"NC-RUNTIME-BEHAVIOR"));
+    assert!(report.not_checked.contains(&"NC-UPGRADE-AUTHORITY"));
+}
+
+#[test]
+fn test_compact_soroban_host_import_codes() {
+    use scan_core::detectors::{HOST_IMPORTS, host_import_name};
+
+    // Every mapped compact Soroban (module, field) pair resolves to its canonical name.
+    assert!(!HOST_IMPORTS.is_empty());
+    for &((module, field), canonical) in HOST_IMPORTS {
+        assert_eq!(
+            host_import_name(module, field),
+            Some(canonical),
+            "({module:?}, {field:?})"
+        );
+    }
+    assert_eq!(host_import_name("d", "_"), Some("call.call"));
+    assert_eq!(host_import_name("l", "0"), Some("ledger.has_contract_data"));
+
+    // Unmapped, swapped, empty, and non-ASCII codes return None without panicking.
+    for (module, field) in [
+        ("", ""),
+        ("l", ""),
+        ("", "6"),
+        ("x", "6"),
+        ("l", "zz"),
+        ("l", "03"),
+        ("6", "l"),
+        ("🦀", "1"),
+    ] {
+        assert_eq!(
+            host_import_name(module, field),
+            None,
+            "({module:?}, {field:?}) must be unmapped"
+        );
+    }
 }

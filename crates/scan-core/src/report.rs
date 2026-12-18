@@ -135,12 +135,14 @@ pub fn scan_with_limits(
     let wasm_sha256 = hex(&Sha256::digest(bytes));
     let claim = crate::meta::claim(&module.env_meta_bodies);
     let functions = crate::spec::signatures(&module.spec_bodies);
+    let token_like = functions.as_deref().is_some_and(crate::spec::is_token_like);
     let sep41 = functions.as_deref().and_then(crate::spec::sep41_claim);
     let indicators = detect(
         &module,
         known_bad.contains(&wasm_sha256),
         claim,
         sep41.as_ref(),
+        token_like,
     );
     Ok(ScanReport {
         claimed_meta: ClaimedMeta {
