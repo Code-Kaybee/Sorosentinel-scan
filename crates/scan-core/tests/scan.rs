@@ -2,7 +2,11 @@
 
 mod common;
 
-use common::{Dispatch, leb, module, module_dispatch, name, realistic_200kb_module, section};
+use common::{
+    Dispatch, SOROBAN_HOST_IMPORTS, SPEC_CUSTOM, env_meta_bytes, leb, module, module_dispatch,
+    module_with_customs, module_with_exports, module_with_imports, name, realistic_200kb_module,
+    section,
+};
 use scan_core::limits::{
     MAX_CUSTOM_SECTIONS, MAX_ENV_META_BYTES, MAX_ENV_META_SECTIONS, MAX_MODULE_BYTES,
     MAX_SPEC_BYTES, MAX_SPEC_SECTIONS,
@@ -2779,6 +2783,108 @@ fn test_custom_scan_limits() {
     assert_eq!(
         scan_with_limits(&module(&[], &[], &too_many_custom), &hashes, &uncapped),
         Err(ScanError::LimitExceeded("custom_sections"))
+    );
+}
+
+#[test]
+fn test_large_export_surface_performance() {
+    let export_names: Vec<String> = (0..150).map(|i| format!("export_fn_{i}")).collect();
+    let export_refs: Vec<&str> = export_names.iter().map(String::as_str).collect();
+    let bytes = module_with_exports(&export_refs);
+    let hashes = KnownBadHashes::default();
+
+    let start = std::time::Instant::now();
+    let report = scan(&bytes, &hashes).expect("150-export module should scan");
+    let elapsed = start.elapsed();
+
+    assert_eq!(report.metrics.export_count, 150);
+    assert!(report.indicators.is_empty());
+    assert!(
+        elapsed < std::time::Duration::from_millis(50),
+        "150-export scan took {elapsed:?}, expected <50ms"
+    );
+}
+
+#[test]
+fn test_common_builders_cover_soroban_host_imports() {
+    let hashes = KnownBadHashes::default();
+    assert_eq!(SOROBAN_HOST_IMPORTS.len(), 12);
+
+    // Every documented Soroban host import compiles to valid minimal WASM and scans cleanly.
+    for &(mod_name, fn_name) in SOROBAN_HOST_IMPORTS {
+        let bytes = module_with_imports(&[(mod_name, fn_name)]);
+        let report = scan(&bytes, &hashes).expect("host-import fixture should scan");
+        assert_eq!(report.metrics.import_count, 1);
+        assert!(report.claimed_meta.spec_present);
+    }
+
+    // Combined fixture with all 12 host imports.
+    let all_bytes = module_with_imports(SOROBAN_HOST_IMPORTS);
+    let all_report = scan(&all_bytes, &hashes).expect("combined host-import fixture");
+    assert_eq!(all_report.metrics.import_count, SOROBAN_HOST_IMPORTS.len());
+
+    // Export and custom-section builders.
+    let exported = module_with_exports(&["init", "transfer"]);
+    let exp_report = scan(&exported, &hashes).expect("export builder");
+    assert_eq!(exp_report.metrics.export_count, 2);
+    assert!(exp_report.claimed_meta.spec_present);
+
+    let meta = env_meta_bytes(0, 23, 0);
+    let custom = module_with_customs(&[SPEC_CUSTOM, (ENVMETA, meta.as_slice())]);
+    let custom_report = scan(&custom, &hashes).expect("custom section builder");
+    assert!(custom_report.claimed_meta.spec_present);
+    assert_eq!(custom_report.claimed_meta.protocol_version, Some(23));
+}
+
+#[test]
+fn test_ruleset_version_present() {
+    let bytes = module_with_exports(&["hello"]);
+    let hashes = KnownBadHashes::default();
+    let report_a = scan(&bytes, &hashes).expect("scan a");
+    let report_b = scan(&bytes, &hashes).expect("scan b");
+
+    assert!(!report_a.ruleset_version.is_empty());
+    assert_eq!(report_a.ruleset_version, RULESET_VERSION);
+
+    let parts: Vec<&str> = report_a.ruleset_version.split('.').collect();
+    assert_eq!(
+        parts.len(),
+        3,
+        "expected major.minor.patch format, got {:?}",
+        report_a.ruleset_version
+    );
+    assert!(
+        parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+        "non-numeric version segment in {:?}",
+        report_a.ruleset_version
+    );
+
+    let json_a = serde_json::to_string(&report_a).expect("serialize a");
+    let json_b = serde_json::to_string(&report_b).expect("serialize b");
+    assert_eq!(json_a, json_b);
+
+    // Bumping ruleset_version deterministically updates report JSON and SARIF driver metadata.
+    let mut bumped = report_a.clone();
+    bumped.ruleset_version = "9999.0.0";
+    assert_ne!(
+        serde_json::to_string(&bumped).expect("serialize bumped"),
+        json_a
+    );
+    assert_eq!(bumped.wasm_sha256, report_a.wasm_sha256);
+    assert_eq!(bumped.indicators, report_a.indicators);
+    assert_eq!(bumped.not_checked, report_a.not_checked);
+
+    let sarif_a = scan_core::to_sarif(&report_a);
+    let sarif_bumped = scan_core::to_sarif(&bumped);
+    assert_eq!(
+        sarif_a["runs"][0]["tool"]["driver"]["version"],
+        RULESET_VERSION
+    );
+    assert_eq!(
+        sarif_bumped["runs"][0]["tool"]["driver"]["version"],
+        "9999.0.0"
     );
 }
 

@@ -51,6 +51,66 @@ use crate::spec::{self, Sep41Claim};
 
 pub use crate::spec::SPEC_SECTION;
 
+/// Canonical registry of every v1 indicator code emitted by `scan-core`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IndicatorCode {
+    Upgradeable,
+    CreatesContracts,
+    CrossCall,
+    CallIndirect,
+    NoAuthCheck,
+    NoSpec,
+    OldSdk,
+    Sep41Deviation,
+    KnownBadHash,
+}
+
+impl IndicatorCode {
+    /// Every indicator code in the registry.
+    pub const ALL: &'static [Self] = &[
+        Self::Upgradeable,
+        Self::CreatesContracts,
+        Self::CrossCall,
+        Self::CallIndirect,
+        Self::NoAuthCheck,
+        Self::NoSpec,
+        Self::OldSdk,
+        Self::Sep41Deviation,
+        Self::KnownBadHash,
+    ];
+
+    /// Canonical string identifier emitted in `ScanReport` and SARIF `ruleId`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Upgradeable => "S-UPGRADEABLE",
+            Self::CreatesContracts => "S-CREATES-CONTRACTS",
+            Self::CrossCall => "S-CROSS-CALL",
+            Self::CallIndirect => "S-CALL-INDIRECT",
+            Self::NoAuthCheck => "S-NO-AUTH-CHECK",
+            Self::NoSpec => "S-NO-SPEC",
+            Self::OldSdk => "S-OLD-SDK",
+            Self::Sep41Deviation => "S-SEP41-DEVIATION",
+            Self::KnownBadHash => "S-KNOWN-BAD-HASH",
+        }
+    }
+
+    /// Parses a canonical indicator code string, returning `None` if unknown.
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "S-UPGRADEABLE" => Some(Self::Upgradeable),
+            "S-CREATES-CONTRACTS" => Some(Self::CreatesContracts),
+            "S-CROSS-CALL" => Some(Self::CrossCall),
+            "S-CALL-INDIRECT" => Some(Self::CallIndirect),
+            "S-NO-AUTH-CHECK" => Some(Self::NoAuthCheck),
+            "S-NO-SPEC" => Some(Self::NoSpec),
+            "S-OLD-SDK" => Some(Self::OldSdk),
+            "S-SEP41-DEVIATION" => Some(Self::Sep41Deviation),
+            "S-KNOWN-BAD-HASH" => Some(Self::KnownBadHash),
+            _ => None,
+        }
+    }
+}
+
 /// `S-OLD-SDK` fires when the module claims an interface version below this.
 /// The floor is a rule choice, not a network fact, so it is stated with its
 /// evidence: measured 2026-10-28 across the 73 distinct contract modules
@@ -168,23 +228,23 @@ pub fn detect(
     let has = |(module, name): (&str, &str)| m.imports(module, name);
 
     if has(UPDATE_CURRENT_CONTRACT_WASM) {
-        out.push(informational("S-UPGRADEABLE"));
+        out.push(informational(IndicatorCode::Upgradeable));
     }
     if has(CREATE_CONTRACT)
         || has(CREATE_CONTRACT_WITH_CONSTRUCTOR)
         || has(CREATE_ASSET_CONTRACT)
         || has(UPLOAD_WASM)
     {
-        out.push(informational("S-CREATES-CONTRACTS"));
+        out.push(informational(IndicatorCode::CreatesContracts));
     }
     if has(CALL) || has(TRY_CALL) {
-        out.push(informational("S-CROSS-CALL"));
+        out.push(informational(IndicatorCode::CrossCall));
     }
     // Dynamic dispatch: the set of callees is not fixed by the imports, so the
     // static call graph is only partly visible. Presence of the operator is the
     // claim; whether it is ever reached is not analyzed.
     if m.has_table_dispatch {
-        out.push(informational("S-CALL-INDIRECT"));
+        out.push(informational(IndicatorCode::CallIndirect));
     }
     // A module that writes its own storage but imports neither auth host function
     // never asked the host to verify a signature for the caller. This is an import
@@ -203,13 +263,13 @@ pub fn detect(
         let mut facts = BTreeMap::new();
         facts.insert("storage_write_imports".to_owned(), writes.join(","));
         out.push(Indicator {
-            code: "S-NO-AUTH-CHECK",
+            code: IndicatorCode::NoAuthCheck.as_str(),
             informational: true,
             facts,
         });
     }
     if !m.has_custom_section(SPEC_SECTION) {
-        out.push(informational("S-NO-SPEC"));
+        out.push(informational(IndicatorCode::NoSpec));
     }
     if let Some(claim) = claim.filter(|c| c.protocol < OLD_PROTOCOL_FLOOR) {
         let mut facts = BTreeMap::new();
@@ -222,7 +282,7 @@ pub fn detect(
             claim.pre_release.to_string(),
         );
         out.push(Indicator {
-            code: "S-OLD-SDK",
+            code: IndicatorCode::OldSdk.as_str(),
             informational: true,
             facts,
         });
@@ -258,7 +318,7 @@ pub fn detect(
     }
     if known_bad {
         out.push(Indicator {
-            code: "S-KNOWN-BAD-HASH",
+            code: IndicatorCode::KnownBadHash.as_str(),
             informational: false,
             facts: BTreeMap::new(),
         });
@@ -312,7 +372,7 @@ fn sep41_indicator(claim: &Sep41Claim) -> Indicator {
         facts.insert("deviating_functions".to_owned(), bounded_join(&deviations));
     }
     Indicator {
-        code: "S-SEP41-DEVIATION",
+        code: IndicatorCode::Sep41Deviation.as_str(),
         informational: true,
         facts,
     }
@@ -333,9 +393,9 @@ fn bounded_join(items: &[String]) -> String {
     s
 }
 
-fn informational(code: &'static str) -> Indicator {
+fn informational(code: IndicatorCode) -> Indicator {
     Indicator {
-        code,
+        code: code.as_str(),
         informational: true,
         facts: BTreeMap::new(),
     }

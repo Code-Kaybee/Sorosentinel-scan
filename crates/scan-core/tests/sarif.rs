@@ -7,11 +7,12 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use common::module;
 use scan_core::{
-    Indicator, KnownBadHashes, RULESET_VERSION, ScanMetrics, ScanReport, scan, to_sarif,
+    Indicator, IndicatorCode, KnownBadHashes, RULESET_VERSION, ScanMetrics, ScanReport,
+    rule_metadata, scan, to_sarif,
 };
 use serde_json::Value;
 
@@ -272,4 +273,54 @@ fn a_module_that_fails_to_parse_is_an_error_not_an_empty_log() {
     // an unparseable module never produces one. Pinned so a future change that
     // swallowed parse errors into an empty log is caught.
     assert!(scan(b"not wasm at all", &KnownBadHashes::default()).is_err());
+}
+
+#[test]
+fn test_all_indicator_codes_have_sarif_metadata() {
+    assert!(
+        !IndicatorCode::ALL.is_empty(),
+        "indicator registry must not be empty"
+    );
+    let mut seen_ids = BTreeSet::new();
+    let blocked = [
+        "safe",
+        "scam",
+        "fraud",
+        "fake",
+        "stolen",
+        "theft",
+        "hack",
+        "criminal",
+        "illegal",
+        "malicious",
+        "rug pull",
+        "ponzi",
+        "designed to",
+        "tries to",
+    ];
+    for &code in IndicatorCode::ALL {
+        let meta = rule_metadata(code);
+        assert_eq!(meta.id, code.as_str());
+        assert_eq!(IndicatorCode::from_code(meta.id), Some(code));
+        assert!(
+            seen_ids.insert(meta.id),
+            "duplicate indicator ID {}",
+            meta.id
+        );
+        assert_eq!(meta.default_level, "none");
+        assert!(
+            !meta.description.trim().is_empty(),
+            "missing description for {}",
+            meta.id
+        );
+        let lower = meta.description.to_ascii_lowercase();
+        for term in blocked {
+            assert!(
+                !lower.contains(term),
+                "{} description contains blocked term {term:?}: {:?}",
+                meta.id,
+                meta.description
+            );
+        }
+    }
 }

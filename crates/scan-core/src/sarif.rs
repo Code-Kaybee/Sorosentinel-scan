@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+use crate::detectors::IndicatorCode;
 use crate::report::ScanReport;
 
 /// The `version` value the schema's enum accepts, and the only correct one here.
@@ -84,6 +85,55 @@ struct SarifDriver {
 #[derive(Serialize)]
 struct SarifRule {
     id: &'static str,
+}
+
+/// Static SARIF metadata for an [`IndicatorCode`].
+///
+/// Exhaustive matching guarantees every indicator code defines a canonical ID,
+/// default SARIF level, and neutral description free of blocked terms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SarifRuleMetadata {
+    pub id: &'static str,
+    pub default_level: &'static str,
+    pub description: &'static str,
+}
+
+/// Returns the canonical SARIF metadata for `code`.
+///
+/// `to_sarif` continues to emit `level: "none"` on results (per OASIS SARIF
+/// §3.27.10 when `kind` is `"informational"` or `"review"`) and omits
+/// `shortDescription` from serialized `SarifRule` objects (per AGENTS.md §5).
+pub const fn rule_metadata(code: IndicatorCode) -> SarifRuleMetadata {
+    let description = match code {
+        IndicatorCode::Upgradeable => {
+            "Module imports update_current_contract_wasm, indicating self-upgrade capability."
+        }
+        IndicatorCode::CreatesContracts => {
+            "Module imports contract-deployment or wasm-upload host functions."
+        }
+        IndicatorCode::CrossCall => "Module imports cross-contract call host functions.",
+        IndicatorCode::CallIndirect => {
+            "Module contains indirect table-dispatch operators (call_indirect or return_call_indirect)."
+        }
+        IndicatorCode::NoAuthCheck => {
+            "Module imports storage-write host functions without importing caller-auth host functions."
+        }
+        IndicatorCode::NoSpec => "Module does not contain a contractspecv0 custom section.",
+        IndicatorCode::OldSdk => {
+            "Module claims a protocol version below the configured floor in contractenvmetav0."
+        }
+        IndicatorCode::Sep41Deviation => {
+            "Module's contractspecv0 token interface differs from the SEP-41 baseline."
+        }
+        IndicatorCode::KnownBadHash => {
+            "Module SHA-256 matches an entry in the caller-supplied known-bad hash list."
+        }
+    };
+    SarifRuleMetadata {
+        id: code.as_str(),
+        default_level: LEVEL_NONE,
+        description,
+    }
 }
 
 #[derive(Serialize)]

@@ -228,3 +228,48 @@ pub fn realistic_200kb_module() -> Vec<u8> {
 
     m
 }
+
+/// Empty `contractspecv0` custom section used by minimal fixture builders.
+pub const SPEC_CUSTOM: (&str, &[u8]) = (scan_core::detectors::SPEC_SECTION, b"");
+
+/// Every Soroban host-import `(module, function)` pair documented in
+/// `scan_core::detectors` (verified against `rs-soroban-env` v30.0.0).
+pub const SOROBAN_HOST_IMPORTS: &[(&str, &str)] = &[
+    ("l", "6"), // ledger.update_current_contract_wasm
+    ("l", "3"), // ledger.create_contract
+    ("l", "e"), // ledger.create_contract_with_constructor
+    ("l", "4"), // ledger.create_asset_contract
+    ("l", "5"), // ledger.upload_wasm
+    ("l", "_"), // ledger.put_contract_data
+    ("l", "2"), // ledger.del_contract_data
+    ("a", "0"), // address.require_auth
+    ("a", "_"), // address.require_auth_for_args
+    ("a", "3"), // address.authorize_as_curr_contract
+    ("d", "_"), // call.call
+    ("d", "0"), // call.try_call
+];
+
+/// Builds a valid minimal WASM module containing `imports` and an empty
+/// `contractspecv0` custom section.
+pub fn module_with_imports(imports: &[(&str, &str)]) -> Vec<u8> {
+    module(imports, &[], &[SPEC_CUSTOM])
+}
+
+/// Builds a valid minimal WASM module exporting `exports` with an empty
+/// `contractspecv0` custom section.
+pub fn module_with_exports(exports: &[&str]) -> Vec<u8> {
+    module(&[], exports, &[SPEC_CUSTOM])
+}
+
+/// Builds a valid minimal WASM module containing `customs` custom sections.
+pub fn module_with_customs(customs: &[(&str, &[u8])]) -> Vec<u8> {
+    module(&[], &[], customs)
+}
+
+/// Encodes a 12-byte `SCEnvMetaEntry` payload for `contractenvmetav0`.
+pub fn env_meta_bytes(kind: u32, protocol: u32, pre_release: u32) -> Vec<u8> {
+    [kind, protocol, pre_release]
+        .iter()
+        .flat_map(|v| v.to_be_bytes())
+        .collect()
+}

@@ -10,12 +10,13 @@ pub mod report;
 pub mod sarif;
 pub mod spec;
 
+pub use detectors::IndicatorCode;
 pub use limits::ScanLimits;
 pub use report::{
     ClaimedMeta, Indicator, KnownBadHashes, ScanError, ScanMetrics, ScanReport, scan,
     scan_with_limits,
 };
-pub use sarif::to_sarif;
+pub use sarif::{SarifRuleMetadata, rule_metadata, to_sarif};
 
 /// Stamped into every report. Change it whenever detectors or caps change.
 pub const RULESET_VERSION: &str = "2026.12.3";
