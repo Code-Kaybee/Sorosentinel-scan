@@ -51,6 +51,10 @@ impl Module {
             .any(|(m, n)| m == module && n == name)
     }
 
+    pub fn exports(&self, name: &str) -> bool {
+        self.function_exports.iter().any(|e| e == name)
+    }
+
     pub fn has_custom_section(&self, name: &str) -> bool {
         self.custom_sections.iter().any(|s| s == name)
     }

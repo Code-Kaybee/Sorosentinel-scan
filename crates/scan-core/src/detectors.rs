@@ -59,6 +59,15 @@ pub use crate::spec::SPEC_SECTION;
 /// never raises a level on its own.
 pub const OLD_PROTOCOL_FLOOR: u32 = 21;
 
+/// Export name used by Soroban custom-account (smart-wallet) contracts.
+pub const CUSTOM_ACCOUNT_AUTH_EXPORT: &str = "__check_auth";
+
+/// Returns `true` when the parsed module exports `__check_auth`, identifying
+/// a Soroban custom-account contract.
+pub fn is_custom_account(m: &Module) -> bool {
+    m.exports(CUSTOM_ACCOUNT_AUTH_EXPORT)
+}
+
 const UPDATE_CURRENT_CONTRACT_WASM: (&str, &str) = ("l", "6");
 const CREATE_CONTRACT: (&str, &str) = ("l", "3");
 const CREATE_CONTRACT_WITH_CONSTRUCTOR: (&str, &str) = ("l", "e");
