@@ -2990,3 +2990,304 @@ fn test_compact_soroban_host_import_codes() {
         );
     }
 }
+
+// #149–#152: the wire shapes below were checked against the installed
+// go-stellar-sdk v0.7.3 XDR (Stellar-contract-spec.x / contract-env-meta.x).
+fn typed_spec_function(name: &str, input: &[u8], output: &[u8]) -> Vec<u8> {
+    let mut bytes = 0u32.to_be_bytes().to_vec();
+    xdr_string("", &mut bytes);
+    xdr_string(name, &mut bytes);
+    bytes.extend(1u32.to_be_bytes());
+    xdr_string("", &mut bytes);
+    xdr_string("value", &mut bytes);
+    bytes.extend(input);
+    bytes.extend(1u32.to_be_bytes());
+    bytes.extend(output);
+    bytes
+}
+
+/// Every UDT arm has a doc, library, name, and a counted list. Exercise real
+/// fields/cases, including both union-case arms, rather than empty placeholders.
+fn spec_udt(kind: u32, name: &str) -> Vec<u8> {
+    let mut bytes = kind.to_be_bytes().to_vec();
+    xdr_string("type documentation", &mut bytes);
+    xdr_string("fixture", &mut bytes);
+    xdr_string(name, &mut bytes);
+    bytes.extend((if kind == 2 { 2u32 } else { 1u32 }).to_be_bytes());
+    match kind {
+        1 => {
+            xdr_string("field documentation", &mut bytes);
+            xdr_string("value", &mut bytes);
+            bytes.extend(4u32.to_be_bytes()); // U32
+        }
+        2 => {
+            bytes.extend(0u32.to_be_bytes()); // void case
+            xdr_string("", &mut bytes);
+            xdr_string("Empty", &mut bytes);
+            bytes.extend(1u32.to_be_bytes()); // tuple case
+            xdr_string("", &mut bytes);
+            xdr_string("Value", &mut bytes);
+            bytes.extend(1u32.to_be_bytes());
+            bytes.extend(4u32.to_be_bytes());
+        }
+        3 | 4 => {
+            xdr_string("case documentation", &mut bytes);
+            xdr_string("Value", &mut bytes);
+            bytes.extend(7u32.to_be_bytes());
+        }
+        _ => panic!("fixture must use a UDT entry kind"),
+    }
+    bytes
+}
+
+#[test]
+fn test_mixed_spec_udt_and_functions() {
+    use scan_core::limits::MAX_SPEC_ENTRIES;
+    use scan_core::spec::{FunctionSig, signatures};
+
+    let mut body = spec_function("first");
+    let mut expected = vec![FunctionSig {
+        name: "first".into(),
+        inputs: vec![],
+        output: None,
+    }];
+    for (kind, udt_name, function_name) in [
+        (1, "Config", "read_config"),
+        (2, "Choice", "read_choice"),
+        (3, "Mode", "read_mode"),
+        (4, "Failure", "read_failure"),
+    ] {
+        body.extend(spec_udt(kind, udt_name));
+        let mut udt_type = 2000u32.to_be_bytes().to_vec();
+        xdr_string(udt_name, &mut udt_type);
+        body.extend(typed_spec_function(
+            function_name,
+            &udt_type,
+            &4u32.to_be_bytes(),
+        ));
+        expected.push(FunctionSig {
+            name: function_name.into(),
+            inputs: vec![format!("Udt:{udt_name}")],
+            output: Some("U32".into()),
+        });
+    }
+    let wasm = module(&[], &[], &[("contractspecv0", &body)]);
+    let parsed = parse(&wasm).unwrap();
+    // Raw UDT entries remain available in the measured section; function
+    // extraction must neither erase that evidence nor lose later functions.
+    assert_eq!(parsed.spec_bodies, vec![body.clone()]);
+    assert_eq!(signatures(&parsed.spec_bodies), Some(expected));
+    assert_eq!(
+        scan(&wasm, &KnownBadHashes::default()).unwrap().not_checked,
+        NOT_CHECKED
+    );
+
+    // UDTs count toward the total entry cap even though signatures() returns
+    // only functions. Keep the body below the byte/string caps to isolate it.
+    let mut bounded = spec_function("at_limit");
+    for i in 1..MAX_SPEC_ENTRIES {
+        // Empty enum: kind + doc/lib/name + zero case count.
+        bounded.extend(3u32.to_be_bytes());
+        xdr_string("", &mut bounded);
+        xdr_string("", &mut bounded);
+        xdr_string(&format!("Mode{i}"), &mut bounded);
+        bounded.extend(0u32.to_be_bytes());
+    }
+    assert!(bounded.len() < MAX_SPEC_BYTES);
+    let at_cap = signatures(&[bounded.clone()]).expect("512 mixed entries accepted");
+    assert_eq!(at_cap.len(), 1);
+    assert_eq!(at_cap[0].name, "at_limit");
+    bounded.extend(spec_udt(3, "Extra"));
+    assert!(bounded.len() < MAX_SPEC_BYTES);
+    assert!(
+        signatures(&[bounded]).is_none(),
+        "extra UDT must hit entry cap"
+    );
+}
+
+#[test]
+fn test_envmeta_protocol_versions() {
+    use scan_core::meta::{EnvMetaClaim, claim};
+    for protocol in [20, 21, 22, 23, 30] {
+        for pre_release in [0, 1, 0x0102_0304, u32::MAX] {
+            let body = env_meta(0, protocol, pre_release);
+            let wasm = module(&[], &[], &[SPEC, (ENVMETA, &body)]);
+            let parsed = parse(&wasm).unwrap();
+            assert_eq!(parsed.env_meta_bodies, vec![body]);
+            assert_eq!(
+                claim(&parsed.env_meta_bodies),
+                Some(EnvMetaClaim {
+                    protocol,
+                    pre_release
+                })
+            );
+            let report = scan(&wasm, &KnownBadHashes::default()).unwrap();
+            assert_eq!(report.claimed_meta.protocol_version, Some(protocol));
+            assert_eq!(report.not_checked, NOT_CHECKED);
+            let old = report.indicators.iter().find(|i| i.code == "S-OLD-SDK");
+            if protocol < scan_core::detectors::OLD_PROTOCOL_FLOOR {
+                let old = old.expect("old protocol indicator");
+                assert!(old.informational);
+                assert_eq!(old.facts["claimed_protocol_version"], protocol.to_string());
+                assert_eq!(old.facts["claimed_pre_release"], pre_release.to_string());
+            } else {
+                assert!(
+                    old.is_none(),
+                    "prerelease value must not change protocol ordering"
+                );
+            }
+        }
+    }
+    // A claim with a missing prerelease byte cannot default that field to zero.
+    let mut truncated = env_meta(0, 30, 1);
+    truncated.pop();
+    assert!(claim(&[truncated.clone()]).is_none());
+    assert_eq!(
+        claim_of(&[(ENVMETA, &truncated)])
+            .claimed_meta
+            .protocol_version,
+        None
+    );
+}
+
+/// Build nested Option<Vec<Map<String, ...>>> iteratively so the fixture
+/// generator cannot itself overflow while constructing an excessive depth.
+fn nested_spec_type(wrappers: u32) -> (Vec<u8>, String) {
+    let mut bytes = Vec::new();
+    for level in 0..wrappers {
+        let tag: u32 = match level % 3 {
+            0 => 1000,
+            1 => 1002,
+            _ => 1004,
+        };
+        bytes.extend(tag.to_be_bytes());
+        if tag == 1004 {
+            bytes.extend(16u32.to_be_bytes());
+        } // String key
+    }
+    bytes.extend(4u32.to_be_bytes()); // U32 leaf
+    let mut rendered = "U32".to_owned();
+    for level in (0..wrappers).rev() {
+        rendered = match level % 3 {
+            0 => format!("Option<{rendered}>"),
+            1 => format!("Vec<{rendered}>"),
+            _ => format!("Map<String,{rendered}>"),
+        };
+    }
+    (bytes, rendered)
+}
+
+#[test]
+fn test_deeply_nested_spec_typedef() {
+    use scan_core::limits::MAX_SPEC_DEPTH;
+    use scan_core::spec::signatures;
+    for wrappers in [0, 3, MAX_SPEC_DEPTH - 1, MAX_SPEC_DEPTH, 512] {
+        let (nested, expected) = nested_spec_type(wrappers);
+        for in_output in [false, true] {
+            let plain = 4u32.to_be_bytes();
+            let (input, output): (&[u8], &[u8]) = if in_output {
+                (&plain, &nested)
+            } else {
+                (&nested, &plain)
+            };
+            let mut body = typed_spec_function("nested", input, output);
+            body.extend(spec_function("after"));
+            assert!(
+                body.len() < MAX_SPEC_BYTES,
+                "depth, not byte cap, must be tested"
+            );
+            let wasm = module(&[], &[], &[("contractspecv0", &body)]);
+            let parsed = parse(&wasm).expect("valid core WASM at any claimed type depth");
+            assert_eq!(parsed.spec_bodies, vec![body]);
+            let decoded = signatures(&parsed.spec_bodies);
+            if wrappers < MAX_SPEC_DEPTH {
+                let functions = decoded.expect("type at depth cap is readable");
+                assert_eq!(functions.len(), 2);
+                assert_eq!(functions[1].name, "after");
+                if in_output {
+                    assert_eq!(functions[0].output.as_deref(), Some(expected.as_str()));
+                } else {
+                    assert_eq!(functions[0].inputs, [expected.as_str()]);
+                }
+            } else {
+                assert!(
+                    decoded.is_none(),
+                    "over-depth claims are refused, not partially extracted"
+                );
+            }
+            let report = scan(&wasm, &KnownBadHashes::default()).unwrap();
+            assert!(report.claimed_meta.spec_present);
+            assert_eq!(report.not_checked, NOT_CHECKED);
+            assert_eq!(
+                serde_json::to_vec(&report).unwrap(),
+                serde_json::to_vec(&scan(&wasm, &KnownBadHashes::default()).unwrap()).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn test_duplicate_spec_function_names() {
+    use scan_core::spec::{sep41_claim, signatures};
+    let address = 19u32.to_be_bytes();
+    let first = typed_spec_function("balance", &address, &4u32.to_be_bytes());
+    let second = typed_spec_function("balance", &address, &16u32.to_be_bytes());
+    let mut canonical_claim = None;
+    let mut canonical_indicators = None;
+    for (a, b, outputs) in [
+        (&first, &second, ["U32", "String"]),
+        (&second, &first, ["String", "U32"]),
+    ] {
+        let mut body = a.clone();
+        body.extend(spec_function("name"));
+        body.extend(b);
+        body.extend(spec_function("symbol"));
+        let wasm = module(
+            &[],
+            &["balance", "name", "symbol"],
+            &[("contractspecv0", &body)],
+        );
+        let parsed = parse(&wasm).unwrap();
+        let functions = signatures(&parsed.spec_bodies).expect("readable duplicate claims");
+        let duplicates: Vec<_> = functions.iter().filter(|f| f.name == "balance").collect();
+        assert_eq!(functions.len(), 4);
+        assert_eq!(
+            duplicates.len(),
+            2,
+            "neither declaration may overwrite the other"
+        );
+        assert_eq!(
+            duplicates
+                .iter()
+                .map(|f| f.output.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            outputs
+        );
+        let claim = sep41_claim(&functions).expect("both duplicate signatures deviate");
+        assert_eq!(
+            claim.declared, 3,
+            "duplicates must not inflate token name count"
+        );
+        assert_eq!(
+            claim.mismatched.iter().filter(|m| m.0 == "balance").count(),
+            1
+        );
+        if let Some(expected) = &canonical_claim {
+            assert_eq!(&claim, expected);
+        } else {
+            canonical_claim = Some(claim);
+        }
+        let report = scan(&wasm, &KnownBadHashes::default()).unwrap();
+        assert_eq!(report.not_checked, NOT_CHECKED);
+        // Reordering changes the module hash, but not the indicator facts.
+        if let Some(expected) = &canonical_indicators {
+            assert_eq!(&report.indicators, expected);
+        } else {
+            canonical_indicators = Some(report.indicators.clone());
+        }
+        assert_eq!(
+            serde_json::to_vec(&report).unwrap(),
+            serde_json::to_vec(&scan(&wasm, &KnownBadHashes::default()).unwrap()).unwrap()
+        );
+    }
+}
