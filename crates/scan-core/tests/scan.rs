@@ -25,6 +25,17 @@ fn codes(bytes: &[u8]) -> Vec<&'static str> {
         .collect()
 }
 
+fn expected_not_checked(spec_absent: bool, env_meta_absent: bool) -> Vec<&'static str> {
+    let mut expected = NOT_CHECKED.to_vec();
+    if spec_absent {
+        expected.push("NC-SPEC-ABSENT");
+    }
+    if env_meta_absent {
+        expected.push("NC-ENVMETA-ABSENT");
+    }
+    expected
+}
+
 const SPEC: (&str, &[u8]) = ("contractspecv0", b"");
 
 #[test]
@@ -42,15 +53,23 @@ fn minimal_contract_reports_only_what_was_not_checked() {
 }
 
 #[test]
-fn missing_spec_section() {
+fn test_missing_spec_disclosed_in_not_checked() {
     let bytes = module(&[], &["hello"], &[]);
     assert_eq!(codes(&bytes), ["S-NO-SPEC"]);
-    assert!(
-        !scan(&bytes, &KnownBadHashes::default())
-            .unwrap()
-            .claimed_meta
-            .spec_present
-    );
+    let report = scan(&bytes, &KnownBadHashes::default()).unwrap();
+    assert!(!report.claimed_meta.spec_present);
+    assert!(report.not_checked.contains(&"NC-SPEC-ABSENT"));
+}
+
+#[test]
+fn test_missing_envmeta_disclosed_in_not_checked() {
+    let report = scan(
+        &module(&[], &["hello"], &[SPEC]),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    assert_eq!(report.claimed_meta.protocol_version, None);
+    assert!(report.not_checked.contains(&"NC-ENVMETA-ABSENT"));
 }
 
 #[test]
@@ -219,6 +238,35 @@ fn an_unreadable_claim_is_absent_not_a_guess() {
         assert!(
             !r.indicators.iter().any(|i| i.code == "S-OLD-SDK"),
             "{customs:?}"
+        );
+    }
+}
+
+#[test]
+fn test_adversarial_rssdkver_strings() {
+    for version in [
+        "21.0.0-rc.1+build.99",
+        "999999999999999",
+        "not-a-semver-version",
+    ] {
+        let metadata = [
+            contract_meta_entry("rsver", "rustc-version"),
+            contract_meta_entry("rssdkver", version),
+        ]
+        .concat();
+        let report = scan(
+            &module(
+                &[],
+                &["f"],
+                &[(scan_core::meta::CONTRACT_META_SECTION, &metadata)],
+            ),
+            &KnownBadHashes::default(),
+        )
+        .unwrap();
+        assert_eq!(report.claimed_meta.sdk_version.as_deref(), Some(version));
+        assert_eq!(
+            serde_json::to_value(report).unwrap()["claimed_meta"]["sdk_version"],
+            version
         );
     }
 }
@@ -710,6 +758,8 @@ fn test_no_imports_no_exports_wasm() {
             "NC-SEP41-CONFORMANCE",
             "NC-SOURCE-CODE",
             "NC-UPGRADE-AUTHORITY",
+            "NC-SPEC-ABSENT",
+            "NC-ENVMETA-ABSENT",
         ]
     );
     assert!(!r.claimed_meta.spec_present);
@@ -752,6 +802,13 @@ fn xdr_string(s: &str, out: &mut Vec<u8>) {
     out.extend(std::iter::repeat_n(0u8, (4 - s.len() % 4) % 4));
 }
 
+fn contract_meta_entry(key: &str, value: &str) -> Vec<u8> {
+    let mut entry = 0u32.to_be_bytes().to_vec();
+    xdr_string(key, &mut entry);
+    xdr_string(value, &mut entry);
+    entry
+}
+
 /// One `SCSpecFunctionV0` entry with no inputs and no outputs.
 fn spec_function(name: &str) -> Vec<u8> {
     let mut b = Vec::new();
@@ -761,6 +818,35 @@ fn spec_function(name: &str) -> Vec<u8> {
     b.extend(0u32.to_be_bytes()); // no inputs
     b.extend(0u32.to_be_bytes()); // no outputs
     b
+}
+
+fn spec_event_v0(name: &str) -> Vec<u8> {
+    let mut b = 5u32.to_be_bytes().to_vec(); // SC_SPEC_ENTRY_EVENT_V0
+    xdr_string("", &mut b); // doc
+    xdr_string("", &mut b); // lib
+    xdr_string(name, &mut b);
+    b.extend(1u32.to_be_bytes()); // one topic
+    xdr_string("changed", &mut b);
+    b.extend(1u32.to_be_bytes()); // one parameter
+    xdr_string("", &mut b); // doc
+    xdr_string("who", &mut b);
+    b.extend(19u32.to_be_bytes()); // SC_SPEC_TYPE_ADDRESS
+    b.extend(0u32.to_be_bytes()); // SC_SPEC_EVENT_PARAM_LOCATION_EVENT
+    b.extend(0u32.to_be_bytes()); // SC_SPEC_EVENT_DATA_FORMAT_SINGLE_VALUE
+    b
+}
+
+#[test]
+fn test_spec_event_v0_entries() {
+    let spec = [spec_function("invoke"), spec_event_v0("Changed")].concat();
+    assert_eq!(
+        scan_core::spec::signatures(&[spec]),
+        Some(vec![scan_core::spec::FunctionSig {
+            name: "invoke".to_owned(),
+            inputs: Vec::new(),
+            output: None,
+        }])
+    );
 }
 
 fn blocked_terms() -> Vec<String> {
@@ -1109,7 +1195,7 @@ fn test_empty_valid_wasm_module() {
         "93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476",
     );
     assert_eq!(r.ruleset_version, RULESET_VERSION);
-    assert_eq!(r.not_checked, scan_core::report::NOT_CHECKED);
+    assert_eq!(r.not_checked, expected_not_checked(true, true));
     assert_eq!(codes(&bytes), ["S-NO-SPEC"]);
     assert!(!r.claimed_meta.spec_present);
     assert_eq!(r.claimed_meta.protocol_version, None);
@@ -1235,6 +1321,11 @@ fn storage(memories: &[Limits], tables: &[Limits]) -> Vec<u8> {
 fn retained(module: &Module) -> usize {
     module.spec_bodies.iter().map(Vec::len).sum::<usize>()
         + module.env_meta_bodies.iter().map(Vec::len).sum::<usize>()
+        + module
+            .contract_meta_bodies
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>()
 }
 
 #[test]
@@ -1270,7 +1361,7 @@ fn test_multi_memory_and_table_wasm() {
         let r = scan(&bytes, &KnownBadHashes::default()).unwrap_or_else(|e| panic!("{label}: {e}"));
         assert_eq!(r.indicators, base.indicators, "{label}");
         assert_eq!(r.claimed_meta, base.claimed_meta, "{label}");
-        assert_eq!(r.not_checked, NOT_CHECKED.to_vec(), "{label}");
+        assert_eq!(r.not_checked, expected_not_checked(true, true), "{label}");
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
             serde_json::to_string(&scan(&bytes, &KnownBadHashes::default()).unwrap()).unwrap(),
@@ -1434,7 +1525,7 @@ fn test_custom_section_size_cap() {
         r.indicators.is_empty(),
         "no S-NO-SPEC, and nothing invented"
     );
-    assert_eq!(r.not_checked, NOT_CHECKED.to_vec());
+    assert_eq!(r.not_checked, expected_not_checked(false, true));
     let parsed = parse(&bytes).unwrap();
     assert_eq!(parsed.spec_bodies, vec![Vec::<u8>::new()]);
     assert_eq!(retained(&parsed), 0);
@@ -1580,7 +1671,11 @@ fn test_non_soroban_host_imports() {
     // the report stays silent about capabilities the module did not claim.
     let r = scan(&bytes, &KnownBadHashes::default()).unwrap();
     assert!(r.indicators.is_empty(), "{:?}", r.indicators);
-    assert_eq!(r.not_checked.len(), 6, "not_checked is never trimmed");
+    assert_eq!(
+        r.not_checked.len(),
+        expected_not_checked(false, true).len(),
+        "not_checked is never trimmed"
+    );
 
     // Mixed imports: the Soroban call import is still detected next to a foreign one.
     assert_eq!(
@@ -1860,7 +1955,7 @@ fn test_creates_contracts_indicator() {
         fired[0].facts.is_empty(),
         "the code is the whole claim in this ruleset",
     );
-    assert_eq!(r.not_checked, NOT_CHECKED.to_vec());
+    assert_eq!(r.not_checked, expected_not_checked(false, true));
 
     // Negative fixtures: reading and replacing are not creating, and a
     // matching code in a foreign module or with extra digits does not match.
@@ -2178,7 +2273,7 @@ fn test_upgradeable_indicator_positive_and_negative() {
         "{:?}",
         report.not_checked
     );
-    assert_eq!(report.not_checked, NOT_CHECKED.to_vec());
+    assert_eq!(report.not_checked, expected_not_checked(false, true));
 
     // Negative fixtures: no imports, neighbouring `ledger` codes, foreign module
     // with the same function code, and extra-digit variants must not trigger it.
@@ -2557,7 +2652,7 @@ fn test_upload_contract_wasm_import() {
         report.indicators[0].informational,
         "never raises a level alone"
     );
-    assert_eq!(report.not_checked, NOT_CHECKED.to_vec());
+    assert_eq!(report.not_checked, expected_not_checked(false, true));
 
     // Combined with other contract-deployment imports, it still reports one
     // deduplicated S-CREATES-CONTRACTS capability.
@@ -3059,7 +3154,7 @@ fn test_declared_uncalled_import_behavior() {
         ["S-UPGRADEABLE"]
     );
     assert!(report.indicators[0].informational);
-    assert_eq!(report.not_checked, NOT_CHECKED.to_vec());
+    assert_eq!(report.not_checked, expected_not_checked(false, true));
     assert!(report.not_checked.contains(&"NC-RUNTIME-BEHAVIOR"));
     assert!(report.not_checked.contains(&"NC-UPGRADE-AUTHORITY"));
 }
