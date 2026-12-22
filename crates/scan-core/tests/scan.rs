@@ -706,6 +706,113 @@ fn test_unsupported_wasm_version() {
         );
     }
 }
+// ---- #161 wasm_sha256 format and vector ----
+
+#[test]
+fn test_wasm_sha256_vector() {
+    // Known test vector: SHA-256 of the 8-byte empty core module preamble.
+    let empty = b"\0asm\x01\0\0\0";
+    let expected_empty = "93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476";
+    let r = scan(empty, &KnownBadHashes::default()).unwrap();
+    assert_eq!(r.wasm_sha256, expected_empty);
+
+    let fixtures: Vec<(&str, Vec<u8>)> = vec![
+        ("empty module", empty.to_vec()),
+        ("contract fixture", module(&[("l", "6")], &["f"], &[SPEC])),
+        ("realistic 200KB module", realistic_200kb_module()),
+    ];
+    for (label, bytes) in fixtures {
+        let report =
+            scan(&bytes, &KnownBadHashes::default()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let got = &report.wasm_sha256;
+        assert_eq!(got.len(), 64, "{label}: wrong length");
+        assert!(
+            got.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{label}: {got:?} is not 64 lowercase hex chars"
+        );
+        assert_eq!(sha256_hex(&bytes), *got, "{label}: wrong SHA-256");
+    }
+}
+
+// ---- #162 not_checked is always present ----
+
+#[test]
+fn test_not_checked_always_non_empty() {
+    let old_claim = env_meta(0, 20, 0);
+    let sep41_deviation: Vec<u8> = ["allowance", "approve", "balance"]
+        .iter()
+        .flat_map(|name| spec_function(name))
+        .collect();
+    let known_bad_bytes = module(&[("l", "6")], &[], &[SPEC]);
+    let sha = scan(&known_bad_bytes, &KnownBadHashes::default())
+        .unwrap()
+        .wasm_sha256;
+    let known_bad = KnownBadHashes::parse(&sha).unwrap();
+
+    let fixtures: Vec<(&str, Vec<u8>, KnownBadHashes)> = vec![
+        (
+            "minimal contract",
+            module(&[], &["hello"], &[SPEC]),
+            KnownBadHashes::default(),
+        ),
+        (
+            "missing spec",
+            module(&[], &["hello"], &[]),
+            KnownBadHashes::default(),
+        ),
+        (
+            "all indicators",
+            module(
+                &[("l", "6"), ("l", "3"), ("d", "_"), ("p", "1")],
+                &["f"],
+                &[(ENVMETA, old_claim.as_slice()), SPEC],
+            ),
+            KnownBadHashes::default(),
+        ),
+        (
+            "SEP-41 deviation",
+            module(&[], &[], &[("contractspecv0", sep41_deviation.as_slice())]),
+            KnownBadHashes::default(),
+        ),
+        ("known-bad hash", known_bad_bytes, known_bad),
+        (
+            "indirect dispatch",
+            module_dispatch(&[("d", "_")], Dispatch::CallIndirect),
+            KnownBadHashes::default(),
+        ),
+        (
+            "realistic 200KB module",
+            realistic_200kb_module(),
+            KnownBadHashes::default(),
+        ),
+    ];
+
+    for (label, bytes, hashes) in fixtures {
+        let report = scan(&bytes, &hashes).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(
+            !report.not_checked.is_empty(),
+            "{label}: not_checked must never be empty"
+        );
+        assert!(
+            report.not_checked.contains(&"NC-RUNTIME-BEHAVIOR"),
+            "{label}: missing static-analysis-only disclosure: {:?}",
+            report.not_checked
+        );
+        assert!(
+            report.not_checked.contains(&"NC-SOURCE-CODE"),
+            "{label}: missing source-code disclosure: {:?}",
+            report.not_checked
+        );
+        assert_eq!(report.not_checked, NOT_CHECKED.to_vec(), "{label}");
+
+        let json = serde_json::to_value(&report).unwrap();
+        let disclosed = json["not_checked"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{label}: not_checked missing from JSON"));
+        assert!(!disclosed.is_empty(), "{label}: JSON not_checked is empty");
+    }
+}
+
 // ---- parse and indicator contract tests ----
 
 fn sha256_hex(bytes: &[u8]) -> String {
