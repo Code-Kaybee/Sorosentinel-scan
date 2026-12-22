@@ -1,6 +1,7 @@
 //! End-to-end CLI tests: a real process, real exit codes, both output formats.
 //! Scan has no server, so the process boundary is its integration surface.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -308,4 +309,149 @@ fn test_cli_symlink_handling() {
     assert_eq!(code, 1);
     assert_eq!(stdout, "");
     assert_eq!(stderr.trim(), r#"{"error":"unreadable_input"}"#);
+}
+
+/// An empty, readable spec suppresses S-NO-SPEC without claiming a token API.
+/// The six not_checked disclosures must remain even when no indicator fires.
+const ZERO_INDICATOR_MODULE: &[u8] = b"\0asm\x01\0\0\0\0\x0f\x0econtractspecv0";
+
+#[test]
+fn test_cli_exit_code_matrix() {
+    let cases = [
+        ("matrix-zero.wasm", ZERO_INDICATOR_MODULE, 0, None),
+        ("matrix-indicator.wasm", EMPTY_MODULE, 0, None),
+        ("matrix-malformed.wasm", NOT_WASM, 1, Some("invalid_wasm")),
+    ];
+    for format in ["json", "sarif"] {
+        for (name, bytes, expected_code, error) in cases {
+            let file = fixture(name, bytes);
+            let (code, stdout, stderr) =
+                run(&[file.to_str().expect("path"), "--format", format], None);
+            assert_eq!(code, expected_code, "{name} {format}: {stderr}");
+            if let Some(error) = error {
+                assert!(stdout.is_empty(), "{name} {format}: {stdout}");
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&stderr).unwrap(),
+                    serde_json::json!({"error": error})
+                );
+            } else {
+                assert!(stderr.is_empty(), "{name} {format}: {stderr}");
+                let value: serde_json::Value = serde_json::from_str(&stdout).expect("report");
+                if format == "json" {
+                    assert_eq!(
+                        value["indicators"].as_array().unwrap().len(),
+                        usize::from(bytes == EMPTY_MODULE)
+                    );
+                    assert!(!value["not_checked"].as_array().unwrap().is_empty());
+                } else {
+                    assert_eq!(
+                        rule_ids(&value).contains(&"S-NO-SPEC".to_owned()),
+                        bytes == EMPTY_MODULE
+                    );
+                }
+            }
+        }
+        let absent = scratch_dir().join(format!("matrix-missing-{format}.wasm"));
+        assert!(!absent.exists(), "missing-input fixture must not exist");
+        let (code, stdout, stderr) =
+            run(&[absent.to_str().expect("path"), "--format", format], None);
+        assert_eq!(code, 1);
+        assert!(stdout.is_empty());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stderr).unwrap(),
+            serde_json::json!({"error": "unreadable_input"})
+        );
+    }
+}
+
+/// A valid module right at the byte cap. An uninterpreted custom section fills
+/// the remaining space; the length itself is encoded as unsigned LEB128.
+fn module_at_size_cap() -> Vec<u8> {
+    let mut bytes = ZERO_INDICATOR_MODULE.to_vec();
+    let payload_len = MAX_MODULE_BYTES - bytes.len() - 4; // section id + 3-byte length
+    assert!((1 << 14..1 << 21).contains(&payload_len));
+    bytes.push(0);
+    let mut length = payload_len;
+    loop {
+        let low = (length & 0x7f) as u8;
+        length >>= 7;
+        bytes.push(low | if length == 0 { 0 } else { 0x80 });
+        if length == 0 {
+            break;
+        }
+    }
+    bytes.push(0); // empty custom-section name
+    bytes.resize(MAX_MODULE_BYTES, 0);
+    bytes
+}
+
+#[test]
+fn test_cli_stdin_and_size_cap() {
+    let at_cap = module_at_size_cap();
+    let mut over_cap = at_cap.clone();
+    over_cap.push(0);
+    for format in ["json", "sarif"] {
+        for (name, bytes) in [
+            ("small", ZERO_INDICATOR_MODULE),
+            ("at-cap", at_cap.as_slice()),
+        ] {
+            let file = fixture(&format!("stdin-{name}-{format}.wasm"), bytes);
+            let file_output = run(&[file.to_str().expect("path"), "--format", format], None);
+            let stdin_output = run(&["-", "--format", format], Some(bytes));
+            assert_eq!(file_output.0, 0, "{name} {format}: {}", file_output.2);
+            assert!(!file_output.1.is_empty());
+            assert!(file_output.2.is_empty());
+            // Compare the serialized bytes, including the final newline, not JSON values.
+            assert_eq!(stdin_output, file_output, "{name} {format}");
+        }
+        let file = fixture(&format!("stdin-over-cap-{format}.wasm"), &over_cap);
+        for output in [
+            run(&[file.to_str().expect("path"), "--format", format], None),
+            run(&["-", "--format", format], Some(&over_cap)),
+        ] {
+            assert_eq!(output.0, 1);
+            assert!(output.1.is_empty());
+            assert_eq!(output.2.trim(), r#"{"error":"too_large"}"#);
+        }
+    }
+}
+
+#[test]
+fn test_cli_sarif_required_fields() {
+    for (name, bytes) in [("zero", ZERO_INDICATOR_MODULE), ("indicator", EMPTY_MODULE)] {
+        let file = fixture(&format!("sarif-fields-{name}.wasm"), bytes);
+        let value = stdout_json(&[file.to_str().expect("path"), "--format", "sarif"]);
+        assert_eq!(
+            value["$schema"],
+            "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json"
+        );
+        assert_eq!(value["version"], "2.1.0");
+        let runs = value["runs"].as_array().expect("runs array");
+        assert_eq!(runs.len(), 1);
+        let driver = &runs[0]["tool"]["driver"];
+        assert_eq!(driver["name"], "sorosentinel-scan");
+        assert_eq!(driver["version"], scan_core::RULESET_VERSION);
+        let rules = driver["rules"].as_array().expect("rules array");
+        let mut ids = BTreeSet::new();
+        for rule in rules {
+            let id = rule["id"].as_str().expect("string rule ID");
+            assert!(!id.is_empty());
+            assert!(ids.insert(id), "duplicate rule ID {id}");
+        }
+        let results = runs[0]["results"].as_array().expect("results array");
+        assert!(
+            !results.is_empty(),
+            "not_checked disclosures remain visible"
+        );
+        for result in results {
+            let id = result["ruleId"].as_str().expect("string ruleId");
+            assert!(ids.contains(id), "undeclared result {id}");
+            assert!(
+                !result["message"]["text"]
+                    .as_str()
+                    .expect("message text")
+                    .is_empty()
+            );
+        }
+    }
 }
