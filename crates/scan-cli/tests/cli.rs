@@ -9,6 +9,14 @@ use scan_core::limits::MAX_MODULE_BYTES;
 
 /// A valid core module with no `contractspecv0`, so it reports `S-NO-SPEC`.
 const EMPTY_MODULE: &[u8] = b"\0asm\x01\0\0\0";
+/// One exported no-op function and an empty `contractspecv0` section: a valid
+/// module that lists no indicators, only `not_checked` codes.
+const NO_INDICATOR_MODULE: &[u8] = b"\0asm\x01\0\0\0\
+    \x01\x04\x01\x60\x00\x00\
+    \x03\x02\x01\x00\
+    \x07\x09\x01\x05hello\x00\x00\
+    \x0a\x04\x01\x02\x00\x0b\
+    \x00\x0f\x0econtractspecv0";
 /// Right magic, wrong body: parses as nothing.
 const NOT_WASM: &[u8] = b"\0asm\x01\x01\x01\x01";
 
@@ -189,11 +197,84 @@ fn a_usage_error_exits_2_and_guesses_nothing() {
         vec!["--bogus", "x"],
         vec!["m.wasm", "--format", "sarif", "--format", "json"],
         vec!["m.wasm", "second.wasm"],
+        vec!["m.wasm", "--fail-on-indicator", "--fail-on-indicator"],
+        vec!["m.wasm", "--help"],
     ] {
         let (code, stdout, stderr) = run(&args, None);
         assert_eq!(code, 2, "{args:?}");
         assert_eq!(stdout, "");
         assert!(stderr.starts_with("usage:"), "{args:?} -> {stderr}");
+    }
+}
+
+/// Strict CI gating is opt-in: without the flag a report with indicators still
+/// exits 0, and with it the exit status is 3, distinct from errors (1) and usage
+/// (2). The report, `not_checked` included, is printed either way.
+#[test]
+fn test_cli_fail_on_indicator_flag() {
+    let flagged = fixture("fail-on-indicator.wasm", EMPTY_MODULE);
+    let flagged_path = flagged.to_str().expect("utf-8 path");
+    let none = fixture("fail-on-indicator-none.wasm", NO_INDICATOR_MODULE);
+    let none_path = none.to_str().expect("utf-8 path");
+
+    // Default behaviour is unchanged.
+    let baseline = stdout_json(&[flagged_path]);
+    assert_eq!(baseline["indicators"][0]["code"], "S-NO-SPEC");
+
+    // Indicators present: exit 3, same report on stdout, nothing on stderr.
+    let (code, stdout, stderr) = run(&[flagged_path, "--fail-on-indicator"], None);
+    assert_eq!(code, 3, "{stderr}");
+    assert_eq!(stderr, "");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("json on stdout");
+    assert_eq!(report, baseline);
+    assert!(report["not_checked"].as_array().expect("nc").len() > 1);
+
+    // The flag works in either position and with SARIF.
+    let sarif_baseline = stdout_json(&[flagged_path, "--format", "sarif"]);
+    let (code, stdout, stderr) = run(
+        &["--fail-on-indicator", flagged_path, "--format", "sarif"],
+        None,
+    );
+    assert_eq!(code, 3, "{stderr}");
+    let log: serde_json::Value = serde_json::from_str(&stdout).expect("sarif on stdout");
+    assert_eq!(log, sarif_baseline);
+
+    // No indicators: exit 0, and `not_checked` is still disclosed.
+    let (code, stdout, stderr) = run(&[none_path, "--fail-on-indicator"], None);
+    assert_eq!(code, 0, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("json on stdout");
+    assert!(
+        report["indicators"]
+            .as_array()
+            .expect("indicators")
+            .is_empty()
+    );
+    assert!(!report["not_checked"].as_array().expect("nc").is_empty());
+
+    // Stdin takes the same path.
+    let (code, _, stderr) = run(&["-", "--fail-on-indicator"], Some(EMPTY_MODULE));
+    assert_eq!(code, 3, "{stderr}");
+
+    // A module that cannot be analyzed is still an error, never a pass or a gate.
+    let bad = fixture("fail-on-indicator-invalid.wasm", NOT_WASM);
+    let (code, stdout, stderr) = run(
+        &[bad.to_str().expect("utf-8 path"), "--fail-on-indicator"],
+        None,
+    );
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert_eq!(stderr.trim(), r#"{"error":"invalid_wasm"}"#);
+}
+
+#[test]
+fn help_documents_the_flags_and_exit_statuses() {
+    for flag in ["--help", "-h"] {
+        let (code, stdout, stderr) = run(&[flag], None);
+        assert_eq!(code, 0, "{flag}");
+        assert_eq!(stderr, "", "{flag}");
+        assert!(stdout.starts_with("usage:"), "{flag} -> {stdout}");
+        assert!(stdout.contains("--fail-on-indicator"), "{flag}");
+        assert!(stdout.contains("  3  "), "{flag}");
     }
 }
 

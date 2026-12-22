@@ -128,6 +128,30 @@ stdout.
 
 `--known-bad-hashes <file>` works with either format.
 
+### Exit status and CI gating
+
+By default Scan is advisory: a printed report exits 0 whatever it lists.
+`--fail-on-indicator` opts in to strict gating for CI. The report is still
+printed in full on stdout, `not_checked` included, and only the exit status
+changes:
+
+| Exit | Meaning |
+|---|---|
+| `0` | Report printed. With `--fail-on-indicator`, the report lists no indicators |
+| `1` | Scan error: `{"error": "<code>"}` on stderr, nothing on stdout |
+| `2` | Usage error |
+| `3` | `--fail-on-indicator` was given and the report lists at least one indicator |
+
+```bash
+cargo run -p scan-cli -- path/to/contract.wasm --fail-on-indicator
+cargo run -p scan-cli -- --help
+```
+
+Every entry in `indicators[]` counts, informational ones included; the flag is
+your own gate and changes no level in the report. `not_checked` codes never
+count, because every report has them. Exit 0 means only that no indicator was
+listed, not that the module was found to be without issues.
+
 ### GitHub Action
 
 `action/` is a composite action for repositories that build Soroban contracts.
