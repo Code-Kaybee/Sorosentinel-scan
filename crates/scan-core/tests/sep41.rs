@@ -536,6 +536,153 @@ fn facts_never_carry_a_name_that_is_not_an_interface_name() {
 }
 
 #[test]
+fn test_sep41_fully_compliant_no_deviation() {
+    // All ten TokenInterface functions with matching signatures: no SEP-41
+    // deviation indicator, and no other SEP-41 indicator either.
+    let r = scan(
+        &module(&[("x", "1")], &[], &[(SPEC, &conforming_token())]),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    assert!(
+        deviation(&r).is_none(),
+        "indicators: {:?}",
+        r.indicators.iter().map(|i| i.code).collect::<Vec<_>>()
+    );
+    assert!(
+        r.indicators.iter().all(|i| !i.code.starts_with("S-SEP41")),
+        "indicators: {:?}",
+        r.indicators.iter().map(|i| i.code).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_sep41_missing_methods() {
+    // transfer + balance + decimals only: the three token names clear the
+    // token-likeness floor, and the seven absent interface names are reported.
+    let address = {
+        let mut v = Vec::new();
+        plain(19, &mut v);
+        v
+    };
+    let muxed = {
+        let mut v = Vec::new();
+        plain(20, &mut v);
+        v
+    };
+    let i128 = {
+        let mut v = Vec::new();
+        plain(11, &mut v);
+        v
+    };
+    let u32_ = {
+        let mut v = Vec::new();
+        plain(4, &mut v);
+        v
+    };
+    let mut spec = Vec::new();
+    spec.extend(function("transfer", &[&address, &muxed, &i128], None));
+    spec.extend(function("balance", &[&address], Some(&i128)));
+    spec.extend(function("decimals", &[], Some(&u32_)));
+
+    let r = report_of(&spec);
+    let d = deviation(&r).expect("deviation reported");
+    assert_eq!(d.facts["declared_interface_functions"], "3");
+    assert_eq!(d.facts["deviating_function_count"], "0");
+    assert_eq!(d.facts["missing_function_count"], "7");
+    assert_eq!(
+        d.facts["missing_functions"],
+        "allowance,approve,burn,burn_from,name,symbol,transfer_from"
+    );
+
+    // A non-token contract declares none of the ten interface names.
+    let mut non_token = Vec::new();
+    non_token.extend(function("withdraw", &[&address], None));
+    assert!(
+        deviation(&report_of(&non_token)).is_none(),
+        "non-token must not trigger SEP-41 check"
+    );
+}
+
+#[test]
+fn test_sep41_arity_mismatch() {
+    // `approve` with 3 parameters instead of 4, `transfer` with 2 instead of 3.
+    let address = {
+        let mut v = Vec::new();
+        plain(19, &mut v);
+        v
+    };
+    let i128 = {
+        let mut v = Vec::new();
+        plain(11, &mut v);
+        v
+    };
+    let u32_ = {
+        let mut v = Vec::new();
+        plain(4, &mut v);
+        v
+    };
+    let mut spec = Vec::new();
+    spec.extend(function("approve", &[&address, &address, &i128], None));
+    spec.extend(function("balance", &[&address], Some(&i128)));
+    spec.extend(function("decimals", &[], Some(&u32_)));
+    spec.extend(function("transfer", &[&address, &i128], None));
+
+    let r = report_of(&spec);
+    let d = deviation(&r).expect("deviation reported");
+    assert_eq!(d.facts["deviating_function_count"], "2");
+    assert_eq!(
+        d.facts["deviating_functions"],
+        "approve: expected fn(Address, Address, I128, U32) -> void, reads fn(Address, Address, I128) -> void; \
+         transfer: expected fn(Address, MuxedAddress, I128) -> void, reads fn(Address, I128) -> void"
+    );
+}
+
+#[test]
+fn test_sep41_return_type_deviation() {
+    // `decimals() -> String` and `balance() -> u32` deviate from SEP-41's
+    // `decimals() -> U32` and `balance() -> I128`.
+    let address = {
+        let mut v = Vec::new();
+        plain(19, &mut v);
+        v
+    };
+    let muxed = {
+        let mut v = Vec::new();
+        plain(20, &mut v);
+        v
+    };
+    let i128 = {
+        let mut v = Vec::new();
+        plain(11, &mut v);
+        v
+    };
+    let u32_ = {
+        let mut v = Vec::new();
+        plain(4, &mut v);
+        v
+    };
+    let string_ = {
+        let mut v = Vec::new();
+        plain(16, &mut v);
+        v
+    };
+    let mut spec = Vec::new();
+    spec.extend(function("balance", &[&address], Some(&u32_)));
+    spec.extend(function("decimals", &[], Some(&string_)));
+    spec.extend(function("transfer", &[&address, &muxed, &i128], None));
+
+    let r = report_of(&spec);
+    let d = deviation(&r).expect("deviation reported");
+    assert_eq!(d.facts["deviating_function_count"], "2");
+    assert_eq!(
+        d.facts["deviating_functions"],
+        "balance: expected fn(Address) -> I128, reads fn(Address) -> U32; \
+         decimals: expected fn() -> U32, reads fn() -> String"
+    );
+}
+
+#[test]
 fn test_contract_event_import_extraction() {
     let spec = conforming_token();
     let exports: Vec<&str> = scan_core::spec::SEP41
