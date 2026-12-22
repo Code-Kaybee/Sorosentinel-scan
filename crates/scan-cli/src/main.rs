@@ -1,9 +1,11 @@
-//! `sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif]`
+//! `sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif] [--fail-on-indicator]`
 //!
 //! Prints a ScanReport as JSON on stdout, or the same report as SARIF 2.1.0 with
 //! `--format sarif`. On failure prints {"error": "<code>"} on stderr and exits 1
-//! (Intel treats any error as unanalyzable); usage errors exit 2. No network
-//! access: Intel supplies the bytes.
+//! (Intel treats any error as unanalyzable); usage errors exit 2. With
+//! `--fail-on-indicator` the report is still printed, and the exit status is 3
+//! when it lists at least one indicator. No network access: Intel supplies the
+//! bytes.
 #![forbid(unsafe_code)]
 
 use std::fs::File;
@@ -13,8 +15,27 @@ use std::process::ExitCode;
 use scan_core::limits::{MAX_KNOWN_BAD_HASHES, MAX_MODULE_BYTES};
 use scan_core::{KnownBadHashes, ScanError, scan, to_sarif};
 
-const USAGE: &str =
-    "usage: sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif]";
+const USAGE: &str = "usage: sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif] [--fail-on-indicator]";
+
+/// Printed on stdout for `--help` or `-h` given alone. Describes flags and exit
+/// statuses only; it says nothing about any module.
+const HELP: &str = "\
+Options:
+  --format json|sarif        Output format (default: json)
+  --known-bad-hashes <file>  File of SHA-256 hashes, one per line
+  --fail-on-indicator        Exit 3 when the report lists at least one indicator;
+                             the report is still printed on stdout
+  -h, --help                 Print this help
+
+Exit status:
+  0  Report printed (with --fail-on-indicator: the report lists no indicators)
+  1  Scan error; {\"error\": \"<code>\"} on stderr, nothing on stdout
+  2  Usage error
+  3  --fail-on-indicator was given and the report lists at least one indicator";
+
+/// Distinct from 1 (error) and 2 (usage) so CI can tell "indicators listed"
+/// apart from "nothing was analyzed".
+const EXIT_INDICATORS_PRESENT: u8 = 3;
 
 /// JSON is the default and the complete record; SARIF is the same report
 /// rendered for code-scanning tools.
@@ -28,6 +49,8 @@ struct Options {
     input: String,
     hashes: Option<String>,
     format: Format,
+    /// Opt-in CI gating. Off by default, so the default exit status is unchanged.
+    fail_on_indicator: bool,
 }
 
 /// Rejects anything it does not understand: an unknown or repeated flag, a flag
@@ -38,6 +61,7 @@ fn parse(args: &[String]) -> Result<Options, ()> {
     let mut input: Option<&str> = None;
     let mut hashes: Option<&str> = None;
     let mut format: Option<Format> = None;
+    let mut fail_on_indicator = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -60,6 +84,13 @@ fn parse(args: &[String]) -> Result<Options, ()> {
                 });
                 i += 2;
             }
+            "--fail-on-indicator" => {
+                if fail_on_indicator {
+                    return Err(());
+                }
+                fail_on_indicator = true;
+                i += 1;
+            }
             other => {
                 // `-` is the documented stdin name, not an unknown flag.
                 if input.is_some() || (other.starts_with('-') && other != "-") {
@@ -74,11 +105,22 @@ fn parse(args: &[String]) -> Result<Options, ()> {
         input: input.ok_or(())?.to_owned(),
         hashes: hashes.map(str::to_owned),
         format: format.unwrap_or(Format::Json),
+        fail_on_indicator,
     })
+}
+
+/// Help only when it is the sole argument, so `--help` can never be mistaken
+/// for a flag value or combined with a scan.
+fn wants_help(args: &[String]) -> bool {
+    matches!(args, [only] if only == "--help" || only == "-h")
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if wants_help(&args) {
+        println!("{USAGE}\n\n{HELP}");
+        return ExitCode::SUCCESS;
+    }
     let options = match parse(&args) {
         Ok(options) => options,
         Err(()) => {
@@ -87,9 +129,15 @@ fn main() -> ExitCode {
         }
     };
     match run(&options) {
-        Ok(output) => {
+        Ok((output, indicators_present)) => {
+            // The report is printed either way, so `not_checked` always reaches
+            // the consumer; the flag changes only the exit status.
             println!("{output}");
-            ExitCode::SUCCESS
+            if options.fail_on_indicator && indicators_present {
+                ExitCode::from(EXIT_INDICATORS_PRESENT)
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(code) => {
             eprintln!("{}", serde_json::json!({ "error": code }));
@@ -98,7 +146,11 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(options: &Options) -> Result<String, &'static str> {
+/// Returns the rendered report and whether it lists any indicator. Informational
+/// indicators count too: the flag is the consumer's own gate and does not change
+/// any level in the report. `not_checked` codes never count, since they are
+/// always present.
+fn run(options: &Options) -> Result<(String, bool), &'static str> {
     let bytes = if options.input == "-" {
         read_capped(io::stdin().lock(), MAX_MODULE_BYTES)
     } else {
@@ -119,10 +171,11 @@ fn run(options: &Options) -> Result<String, &'static str> {
     };
     let report = scan(&bytes, &known_bad).map_err(|e| e.code())?;
     // The JSON path is unchanged: same struct, same serializer, same bytes.
-    match options.format {
+    let output = match options.format {
         Format::Json => serde_json::to_string(&report).map_err(|_| "serialize_failed"),
         Format::Sarif => serde_json::to_string(&to_sarif(&report)).map_err(|_| "serialize_failed"),
-    }
+    }?;
+    Ok((output, !report.indicators.is_empty()))
 }
 
 /// Reads at most `cap` bytes; more than that is an error, never a truncated scan.
@@ -152,6 +205,34 @@ mod tests {
         assert!(parsed.hashes.is_none());
         assert_eq!(parsed.format, Format::Json);
         assert_eq!(parsed.input, "m.wasm");
+        assert!(!parsed.fail_on_indicator);
+    }
+
+    #[test]
+    fn fail_on_indicator_is_a_bare_flag_in_any_position() {
+        for case in [
+            args(&["m.wasm", "--fail-on-indicator"]),
+            args(&["--fail-on-indicator", "m.wasm"]),
+            args(&["-", "--format", "sarif", "--fail-on-indicator"]),
+            args(&["--fail-on-indicator", "--known-bad-hashes", "h.txt", "-"]),
+        ] {
+            let parsed = parse(&case).unwrap();
+            assert!(parsed.fail_on_indicator, "{case:?}");
+        }
+        // It takes no value: a following argument is the input, not its value.
+        let parsed = parse(&args(&["--fail-on-indicator", "m.wasm"])).unwrap();
+        assert_eq!(parsed.input, "m.wasm");
+    }
+
+    #[test]
+    fn help_only_when_alone() {
+        assert!(wants_help(&args(&["--help"])));
+        assert!(wants_help(&args(&["-h"])));
+        assert!(!wants_help(&args(&[])));
+        assert!(!wants_help(&args(&["m.wasm", "--help"])));
+        assert!(!wants_help(&args(&["--known-bad-hashes", "--help"])));
+        // Not help, and not a scan either.
+        assert!(parse(&args(&["m.wasm", "--help"])).is_err());
     }
 
     #[test]
@@ -184,6 +265,9 @@ mod tests {
             ]),
             args(&["a.wasm", "--known-bad-hashes"]),
             args(&["--format", "sarif"]),
+            args(&["a.wasm", "--fail-on-indicator", "--fail-on-indicator"]),
+            args(&["a.wasm", "--fail-on-indicator=true"]),
+            args(&["--fail-on-indicator"]),
         ] {
             assert!(parse(&case).is_err(), "accepted {case:?}");
         }
