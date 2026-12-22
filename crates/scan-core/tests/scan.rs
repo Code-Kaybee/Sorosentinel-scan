@@ -509,6 +509,103 @@ fn never_panics_on_byte_mutations() {
     assert!(ok > 0);
 }
 
+/// A minimal deterministic xorshift64 PRNG so the 1,000 mutated inputs are
+/// identical on every run without pulling in a `rand` dependency.
+struct Prng(u64);
+
+impl Prng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        assert!(n > 0, "range must be non-empty");
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// Flip one bit of a single byte.
+fn mutate_bit_flip(base: &[u8], rng: &mut Prng) -> Vec<u8> {
+    let mut m = base.to_vec();
+    if m.is_empty() {
+        return m;
+    }
+    let i = rng.below(m.len());
+    m[i] ^= 1u8 << rng.below(8);
+    m
+}
+
+/// Cut the module at a random length.
+fn mutate_truncate(base: &[u8], rng: &mut Prng) -> Vec<u8> {
+    base[..rng.below(base.len() + 1)].to_vec()
+}
+
+/// Join a random prefix and suffix (dropping a middle chunk) and append a short
+/// deterministic tail, so the result is a real rearrangement of the input.
+fn mutate_splice(base: &[u8], rng: &mut Prng) -> Vec<u8> {
+    let cut = rng.below(base.len() + 1);
+    let (head, tail) = base.split_at(cut);
+    let skip = rng.below(tail.len() + 1);
+    let mut m = Vec::with_capacity(head.len() + (tail.len() - skip) + 4);
+    m.extend_from_slice(head);
+    m.extend_from_slice(&tail[skip..]);
+    for _ in 0..rng.below(5) {
+        m.push(rng.below(256) as u8);
+    }
+    m
+}
+
+#[test]
+fn test_deterministic_mutation_no_panics() {
+    // 1,000 deterministic PRNG-driven mutations (bit flips, truncations and
+    // splices) of a valid module. A panic anywhere below fails the test; a
+    // malformed input must come back as `Err`, never unwind.
+    let base = module(
+        &[("l", "6"), ("l", "0"), ("d", "_"), ("x", "1")],
+        &["transfer", "balance", "approve", "invoke"],
+        &[SPEC],
+    );
+    assert!(scan(&base, &KnownBadHashes::default()).is_ok());
+
+    let start = std::time::Instant::now();
+    let mut rng = Prng(0x9E37_79B9_7F4A_7C15);
+    let mut stayed_valid = 0usize;
+    for _ in 0..1_000 {
+        let mutated = match rng.below(3) {
+            0 => mutate_bit_flip(&base, &mut rng),
+            1 => mutate_truncate(&base, &mut rng),
+            _ => mutate_splice(&base, &mut rng),
+        };
+        if scan(&mutated, &KnownBadHashes::default()).is_ok() {
+            stayed_valid += 1;
+        }
+    }
+    let elapsed = start.elapsed();
+
+    // Some mutations keep the module valid and some corrupt it, so both the
+    // accept and reject paths are exercised; 100% either way means the base
+    // module is degenerate.
+    assert!(
+        stayed_valid > 0 && stayed_valid < 1_000,
+        "only {stayed_valid} of 1,000 mutations stayed valid"
+    );
+    #[cfg(not(debug_assertions))]
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "mutation sweep took {elapsed:?} (budget: <2s)"
+    );
+    #[cfg(debug_assertions)]
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "mutation sweep took {elapsed:?} (debug budget: <5s)"
+    );
+}
+
 /// Inputs shorter than the 8-byte preamble must reach a typed error rather than
 /// a panic or a half-read module. The control matters as much as the rejections:
 /// without a module that does parse, a fixture that never worked in the first
