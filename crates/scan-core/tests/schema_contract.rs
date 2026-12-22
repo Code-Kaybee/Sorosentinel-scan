@@ -474,3 +474,30 @@ fn validator_rejects_schema_violations() {
 fn pattern_subset_refuses_unknown_syntax() {
     Pattern::compile("^(a|b)$");
 }
+
+#[test]
+fn export_findings_validate_against_the_unchanged_pinned_schema() {
+    // Function-v0: kind, empty doc, name "invoke", no inputs or outputs.
+    let mut spec = Vec::new();
+    spec.extend(0u32.to_be_bytes());
+    spec.extend(0u32.to_be_bytes());
+    spec.extend(6u32.to_be_bytes());
+    spec.extend(b"invoke\0\0");
+    spec.extend(0u32.to_be_bytes());
+    spec.extend(0u32.to_be_bytes());
+    let r = scan(
+        &module(
+            &[],
+            &["invoke", "name", "symbol", "balance", "mint"],
+            &[("contractspecv0", &spec)],
+        ),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    for code in ["S-SPEC-EXPORT-MISMATCH", "S-SEP41-ADMIN-EXPORTS"] {
+        assert!(r.indicators.iter().any(|i| i.code == code));
+    }
+    let json = serde_json::to_value(r).unwrap();
+    let errors = Schemas::pinned().check(&json);
+    assert!(errors.is_empty(), "{errors:?}: {json}");
+}

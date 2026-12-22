@@ -143,6 +143,7 @@ pub fn scan_with_limits(
         claim,
         sep41.as_ref(),
         token_like,
+        functions.as_deref(),
     );
     Ok(ScanReport {
         claimed_meta: ClaimedMeta {

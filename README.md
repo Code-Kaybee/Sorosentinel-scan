@@ -36,7 +36,7 @@ The caps are this repo's own (`crates/scan-core/src/limits.rs`), and only four o
 - The `MAX_SPEC_*` caps were set after sampling 61 distinct contract modules across 6,000 testnet ledgers.
 - The env-meta shape and the `S-OLD-SDK` floor come from a separate 73-module sample, described under [Fuzz seeds](#fuzz-seeds).
 
-The other caps are limits chosen for safety, not copied from the network. `MAX_MODULE_BYTES` carries a `TODO(verify)` against the network's maximum contract size. A section over its cap is dropped entirely, never truncated. Two of the nine indicators read a module's own claims instead of measuring it. Every SARIF result is `level: none`, because no Scan output is a determination.
+The other caps are limits chosen for safety, not copied from the network. `MAX_MODULE_BYTES` carries a `TODO(verify)` against the network's maximum contract size. A section over its cap is dropped entirely, never truncated. Two indicators read a module's own claims instead of measuring it. Every SARIF result is `level: none`, because no Scan output is a determination.
 
 Music: ["Business Moves Vol. 12"](https://www.ende.app) by Sascha Ende, used under CC BY 4.0.
 
@@ -64,16 +64,31 @@ Data flows from Scan to Intel, then through the signed snapshot or API to Guard.
 
 The minimal library is complete. It has:
 - the parser, with resource caps;
-- nine indicators;
+- capability and interface indicators;
 - deterministic `ScanReport` JSON, validated against Intel's pinned schema;
 - the CLI, with SARIF 2.1.0 output (see [Output formats](#output-formats));
 - the [GitHub Action](#github-action);
 - a sandbox image with no network, a read-only filesystem, no capabilities, a syscall allowlist, resource limits and a timeout;
 - fuzz targets for every parser path.
 
-Two of the nine indicators read a module's own claims instead of measuring it:
+Two indicators read a module's own claims instead of measuring it:
 - `S-OLD-SDK` reports the protocol version a module writes in its `contractenvmetav0` section.
 - `S-SEP41-DEVIATION` fires when a module declares three or more of the ten SEP-41 function names (enough to read as a token claim) and the signatures it declares differ from the interface.
+
+`S-SPEC-EXPORT-MISMATCH` compares a fully readable spec with actual WASM
+function exports in both directions. Only the exact standard names `_`,
+`__constructor`, `__check_auth`, and `memory` are excluded. Absent, empty,
+malformed or duplicate spec sections are not treated as an empty function list.
+The complete `spec_only_function_count` and `wasm_only_function_count` accompany
+`spec_only_names_hex` and `wasm_only_names_hex`: UTF-8 hexadecimal prefixes of
+at most 64 bytes for the first three sorted names. Encoding prevents untrusted
+export names from becoming public prose, control characters, or markup.
+
+`S-SEP41-ADMIN-EXPORTS` names actual `clawback`, `mint`, `set_admin`, and
+`set_authorized` exports when the spec or the actual export surface has at
+least three SEP-41 interface names. Those optional names are informational;
+their presence does not establish who can call them or how they behave.
+Both findings retain every `not_checked` disclosure and never raise a level alone.
 
 A module without `S-SEP41-DEVIATION` hasn't been shown to conform. A module that declares nothing token-like is never compared, and neither indicator looks at behaviour, events or what the declared types mean. So `NC-SEP41-CONFORMANCE` stays in `not_checked` even when the indicator fires.
 

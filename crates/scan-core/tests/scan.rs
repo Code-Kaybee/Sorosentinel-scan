@@ -803,7 +803,7 @@ fn test_indicator_descriptions_pass_blocklist() {
         .flat_map(|name| spec_function(name))
         .collect();
     let report_b = scan(
-        &module(&[], &[], &[("contractspecv0", spec.as_slice())]),
+        &module(&[], &["mint"], &[("contractspecv0", spec.as_slice())]),
         &KnownBadHashes::default(),
     )
     .unwrap();
@@ -843,8 +843,10 @@ fn test_indicator_descriptions_pass_blocklist() {
             "S-KNOWN-BAD-HASH",
             "S-NO-SPEC",
             "S-OLD-SDK",
+            "S-SEP41-ADMIN-EXPORTS",
             "S-SEP41-DEVIATION",
             "S-SEP41-NO-EVENTS",
+            "S-SPEC-EXPORT-MISMATCH",
             "S-UPGRADEABLE",
             "S-USES-PRNG",
         ]
@@ -1713,7 +1715,11 @@ fn test_empty_custom_sections() {
         .collect();
     assert_eq!(
         codes(&module(&[], &["f"], &[("contractspecv0", &tokenish)])),
-        ["S-SEP41-DEVIATION", "S-SEP41-NO-EVENTS"],
+        [
+            "S-SEP41-DEVIATION",
+            "S-SEP41-NO-EVENTS",
+            "S-SPEC-EXPORT-MISMATCH"
+        ],
     );
     assert!(codes(&module(&[], &["f"], &[SPEC])).is_empty());
 }
@@ -1869,7 +1875,7 @@ fn test_missing_auth_import_matrix() {
     assert_eq!(
         codes(&module(
             &[("l", "_")],
-            &["f"],
+            &["require_auth"],
             &[("contractspecv0", &claimed)],
         )),
         ["S-NO-AUTH-CHECK"],
@@ -2103,7 +2109,12 @@ fn test_upgradeable_indicator_positive_and_negative() {
     // not a host import, so it must not trigger S-UPGRADEABLE.
     let claimed = spec_function("update_current_contract_wasm");
     assert!(
-        codes(&module(&[], &["upgrade"], &[("contractspecv0", &claimed)])).is_empty(),
+        codes(&module(
+            &[],
+            &["update_current_contract_wasm"],
+            &[("contractspecv0", &claimed)]
+        ))
+        .is_empty(),
         "spec claim alone must not trigger S-UPGRADEABLE"
     );
 }
@@ -2989,4 +3000,99 @@ fn test_compact_soroban_host_import_codes() {
             "({module:?}, {field:?}) must be unmapped"
         );
     }
+}
+
+#[test]
+fn test_hidden_wasm_exports_absent_from_spec() {
+    let spec = spec_function("invoke");
+    let known = KnownBadHashes::default();
+    let clean = module(
+        &[],
+        &["invoke", "_", "__constructor", "__check_auth", "memory"],
+        &[("contractspecv0", &spec)],
+    );
+    assert!(
+        !scan(&clean, &known)
+            .unwrap()
+            .indicators
+            .iter()
+            .any(|i| i.code == "S-SPEC-EXPORT-MISMATCH")
+    );
+    let bytes = module(
+        &[],
+        &["invoke", "mint", "_private"],
+        &[("contractspecv0", &spec)],
+    );
+    let r = scan(&bytes, &known).unwrap();
+    let i = r
+        .indicators
+        .iter()
+        .find(|i| i.code == "S-SPEC-EXPORT-MISMATCH")
+        .expect("hidden exports must be reported");
+    assert!(i.informational);
+    assert_eq!(i.facts["wasm_only_function_count"], "2");
+    assert_eq!(i.facts["wasm_only_names_hex"], "5f70726976617465,6d696e74");
+    assert_eq!(i.facts["spec_only_function_count"], "0");
+    assert_eq!(scan(&bytes, &known).unwrap(), r);
+    assert_eq!(r.not_checked, NOT_CHECKED);
+    for customs in [
+        vec![],
+        vec![("contractspecv0", &b""[..])],
+        vec![("contractspecv0", &b"invalid"[..])],
+        vec![
+            ("contractspecv0", spec.as_slice()),
+            ("contractspecv0", spec.as_slice()),
+        ],
+    ] {
+        let r = scan(&module(&[], &["invoke", "mint"], &customs), &known).unwrap();
+        assert!(
+            !r.indicators
+                .iter()
+                .any(|i| i.code == "S-SPEC-EXPORT-MISMATCH"),
+            "unreadable claims cannot be compared"
+        );
+    }
+}
+
+#[test]
+fn export_mismatch_names_are_bounded_encoded_and_order_independent() {
+    let spec = spec_function("invoke");
+    let long = "z".repeat(200);
+    let names = [
+        "invoke",
+        "alpha",
+        "b\u{202e}<tag>",
+        "safe",
+        long.as_str(),
+        "mint",
+    ];
+    let first = scan(
+        &module(&[], &names, &[("contractspecv0", &spec)]),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    let mut reversed = names;
+    reversed.reverse();
+    let second = scan(
+        &module(&[], &reversed, &[("contractspecv0", &spec)]),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    let find = |r: &scan_core::ScanReport| {
+        r.indicators
+            .iter()
+            .find(|i| i.code == "S-SPEC-EXPORT-MISMATCH")
+            .cloned()
+            .unwrap()
+    };
+    let i = find(&first);
+    assert_eq!(i, find(&second));
+    assert_eq!(i.facts["wasm_only_function_count"], "5");
+    for value in i.facts.values() {
+        assert!(value.len() <= 512);
+        assert!(value.is_ascii());
+        assert!(!value.contains("safe"));
+        assert!(!value.contains('<'));
+    }
+    assert_eq!(i.facts["wasm_only_names_hex"].split(',').count(), 3);
 }
