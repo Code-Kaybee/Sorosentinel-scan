@@ -4,6 +4,16 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
 
 ## [Unreleased]
 
+- `fix(scan-core)`: the `deviating_functions` fact of `S-SEP41-DEVIATION` stays
+  within the schema's 512-character limit. A declared signature with many
+  inputs could push it to several thousand, which made the report invalid. A
+  cut value ends in `...`; `deviating_function_count` is always complete.
+  `RULESET_VERSION` is `2026.12.5`.
+- `fix(scan-core)`: `S-USES-PRNG` and `S-SEP41-NO-EVENTS`, already emitted since
+  `2026.12.3`, are now in `IndicatorCode` and have SARIF rule metadata. The
+  first reports imports of the host's pseudo-random functions, the second a
+  token-like module that does not import `contract_event`. Both are
+  informational.
 - `feat(scan-cli)`: `--fail-on-indicator` for strict CI gating. The report is
   printed as before, and the exit status is 3 when it lists at least one
   indicator (0 when it lists none); errors still exit 1 and usage errors 2.

@@ -869,3 +869,24 @@ fn test_sep41_admin_export_surface() {
             .any(|i| i.code == "S-SEP41-ADMIN-EXPORTS")
     );
 }
+
+#[test]
+fn deviating_functions_fact_stays_within_the_schema_limit() {
+    let address = {
+        let mut v = Vec::new();
+        plain(19, &mut v);
+        v
+    };
+    let many: Vec<&[u8]> = vec![&address; 100];
+    let mut spec = Vec::new();
+    for (name, _, _) in scan_core::spec::SEP41 {
+        spec.extend(function(name, &many, None));
+    }
+
+    let r = report_of(&spec);
+    let d = deviation(&r).expect("deviation reported");
+    let value = &d.facts["deviating_functions"];
+    assert!(value.len() <= 512, "fact is {} bytes", value.len());
+    assert!(value.ends_with("...; (7 more)"), "{value}");
+    assert_eq!(d.facts["deviating_function_count"], "10");
+}
