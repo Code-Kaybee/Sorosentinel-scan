@@ -1,11 +1,12 @@
-//! `sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif] [--fail-on-indicator]`
+//! `sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif] [--pretty] [--fail-on-indicator]`
 //!
 //! Prints a ScanReport as JSON on stdout, or the same report as SARIF 2.1.0 with
-//! `--format sarif`. On failure prints {"error": "<code>"} on stderr and exits 1
-//! (Intel treats any error as unanalyzable); usage errors exit 2. With
-//! `--fail-on-indicator` the report is still printed, and the exit status is 3
-//! when it lists at least one indicator. No network access: Intel supplies the
-//! bytes.
+//! `--format sarif`. Output is one compact line by default; `--pretty` indents
+//! it by two spaces for reading, with the same parsed value. On failure prints
+//! {"error": "<code>"} on stderr and exits 1 (Intel treats any error as
+//! unanalyzable); usage errors exit 2. With `--fail-on-indicator` the report is
+//! still printed, and the exit status is 3 when it lists at least one
+//! indicator. No network access: Intel supplies the bytes.
 #![forbid(unsafe_code)]
 
 use std::fs::File;
@@ -15,7 +16,7 @@ use std::process::ExitCode;
 use scan_core::limits::{MAX_KNOWN_BAD_HASHES, MAX_MODULE_BYTES};
 use scan_core::{KnownBadHashes, ScanError, scan, to_sarif};
 
-const USAGE: &str = "usage: sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif] [--fail-on-indicator]";
+const USAGE: &str = "usage: sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif] [--pretty] [--fail-on-indicator]";
 
 /// Printed on stdout for `--help` or `-h` given alone. Describes flags and exit
 /// statuses only; it says nothing about any module.
@@ -23,6 +24,7 @@ const HELP: &str = "\
 Options:
   --format json|sarif        Output format (default: json)
   --known-bad-hashes <file>  File of SHA-256 hashes, one per line
+  --pretty                   Indent the output by two spaces (default: one line)
   --fail-on-indicator        Exit 3 when the report lists at least one indicator;
                              the report is still printed on stdout
   -h, --help                 Print this help
@@ -49,6 +51,8 @@ struct Options {
     input: String,
     hashes: Option<String>,
     format: Format,
+    /// Two-space indented output for people; the default stays one line for pipes.
+    pretty: bool,
     /// Opt-in CI gating. Off by default, so the default exit status is unchanged.
     fail_on_indicator: bool,
 }
@@ -61,6 +65,7 @@ fn parse(args: &[String]) -> Result<Options, ()> {
     let mut input: Option<&str> = None;
     let mut hashes: Option<&str> = None;
     let mut format: Option<Format> = None;
+    let mut pretty = false;
     let mut fail_on_indicator = false;
     let mut i = 0;
     while i < args.len() {
@@ -84,6 +89,13 @@ fn parse(args: &[String]) -> Result<Options, ()> {
                 });
                 i += 2;
             }
+            "--pretty" => {
+                if pretty {
+                    return Err(());
+                }
+                pretty = true;
+                i += 1;
+            }
             "--fail-on-indicator" => {
                 if fail_on_indicator {
                     return Err(());
@@ -105,6 +117,7 @@ fn parse(args: &[String]) -> Result<Options, ()> {
         input: input.ok_or(())?.to_owned(),
         hashes: hashes.map(str::to_owned),
         format: format.unwrap_or(Format::Json),
+        pretty,
         fail_on_indicator,
     })
 }
@@ -170,11 +183,16 @@ fn run(options: &Options) -> Result<(String, bool), &'static str> {
         }
     };
     let report = scan(&bytes, &known_bad).map_err(|e| e.code())?;
-    // The JSON path is unchanged: same struct, same serializer, same bytes.
-    let output = match options.format {
-        Format::Json => serde_json::to_string(&report).map_err(|_| "serialize_failed"),
-        Format::Sarif => serde_json::to_string(&to_sarif(&report)).map_err(|_| "serialize_failed"),
-    }?;
+    // Without --pretty the JSON path is unchanged: same struct, same serializer,
+    // same bytes. `to_string_pretty` serializes the same value with a two-space
+    // indent, so only whitespace differs.
+    let rendered = match (options.format, options.pretty) {
+        (Format::Json, false) => serde_json::to_string(&report),
+        (Format::Json, true) => serde_json::to_string_pretty(&report),
+        (Format::Sarif, false) => serde_json::to_string(&to_sarif(&report)),
+        (Format::Sarif, true) => serde_json::to_string_pretty(&to_sarif(&report)),
+    };
+    let output = rendered.map_err(|_| "serialize_failed")?;
     Ok((output, !report.indicators.is_empty()))
 }
 
@@ -205,6 +223,7 @@ mod tests {
         assert!(parsed.hashes.is_none());
         assert_eq!(parsed.format, Format::Json);
         assert_eq!(parsed.input, "m.wasm");
+        assert!(!parsed.pretty);
         assert!(!parsed.fail_on_indicator);
     }
 
@@ -233,6 +252,15 @@ mod tests {
         assert!(!wants_help(&args(&["--known-bad-hashes", "--help"])));
         // Not help, and not a scan either.
         assert!(parse(&args(&["m.wasm", "--help"])).is_err());
+    }
+
+    #[test]
+    fn pretty_is_a_bare_flag_in_any_position() {
+        assert!(parse(&args(&["--pretty", "m.wasm"])).unwrap().pretty);
+        let parsed = parse(&args(&["-", "--format", "sarif", "--pretty"])).unwrap();
+        assert!(parsed.pretty);
+        assert_eq!(parsed.format, Format::Sarif);
+        assert_eq!(parsed.input, "-");
     }
 
     #[test]
@@ -265,6 +293,8 @@ mod tests {
             ]),
             args(&["a.wasm", "--known-bad-hashes"]),
             args(&["--format", "sarif"]),
+            args(&["a.wasm", "--pretty", "--pretty"]),
+            args(&["--pretty"]),
             args(&["a.wasm", "--fail-on-indicator", "--fail-on-indicator"]),
             args(&["a.wasm", "--fail-on-indicator=true"]),
             args(&["--fail-on-indicator"]),
