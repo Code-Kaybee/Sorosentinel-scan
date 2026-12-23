@@ -11,7 +11,7 @@ const SPEC: &str = "contractspecv0";
 
 /// Fixtures here carry only contractspecv0, so the environment meta section is
 /// absent and disclosed alongside the always-reported entries.
-fn spec_only_not_checked() -> Vec<&'static str> {
+fn not_checked_without_env_meta() -> Vec<&'static str> {
     let mut expected = scan_core::report::NOT_CHECKED.to_vec();
     expected.push("NC-ENVMETA-ABSENT");
     expected
@@ -773,7 +773,7 @@ fn test_sep41_spec_claims_missing_wasm_export() {
     assert_eq!(i.facts["spec_only_function_count"], "1");
     assert_eq!(i.facts["spec_only_names_hex"], "7472616e73666572");
     assert_eq!(i.facts["wasm_only_function_count"], "0");
-    assert_eq!(r.not_checked, spec_only_not_checked());
+    assert_eq!(r.not_checked, not_checked_without_env_meta());
 }
 
 #[test]
@@ -794,7 +794,7 @@ fn test_sep41_non_token_no_false_positive() {
                 .iter()
                 .any(|i| i.code == "S-SEP41-ADMIN-EXPORTS" || i.code == "S-SPEC-EXPORT-MISMATCH")
         );
-        assert_eq!(r.not_checked, spec_only_not_checked());
+        assert_eq!(r.not_checked, not_checked_without_env_meta());
     }
 }
 
@@ -839,7 +839,7 @@ fn test_sep41_admin_export_surface() {
             deviation(&r).is_none(),
             "admin functions are optional, not interface deviations"
         );
-        assert_eq!(r.not_checked, spec_only_not_checked());
+        assert_eq!(r.not_checked, not_checked_without_env_meta());
     }
     // A claimed admin method that is absent from bytecode is not a capability.
     let mut spec = token.clone();
@@ -870,4 +870,25 @@ fn test_sep41_admin_export_surface() {
             .iter()
             .any(|i| i.code == "S-SEP41-ADMIN-EXPORTS")
     );
+}
+
+#[test]
+fn deviating_functions_fact_stays_within_the_schema_limit() {
+    let address = {
+        let mut v = Vec::new();
+        plain(19, &mut v);
+        v
+    };
+    let many: Vec<&[u8]> = vec![&address; 100];
+    let mut spec = Vec::new();
+    for (name, _, _) in scan_core::spec::SEP41 {
+        spec.extend(function(name, &many, None));
+    }
+
+    let r = report_of(&spec);
+    let d = deviation(&r).expect("deviation reported");
+    let value = &d.facts["deviating_functions"];
+    assert!(value.len() <= 512, "fact is {} bytes", value.len());
+    assert!(value.ends_with("...; (7 more)"), "{value}");
+    assert_eq!(d.facts["deviating_function_count"], "10");
 }
