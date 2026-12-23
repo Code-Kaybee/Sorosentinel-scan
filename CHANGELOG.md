@@ -9,6 +9,11 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
   indicator (0 when it lists none); errors still exit 1 and usage errors 2.
   Without the flag the exit status is unchanged. `--help` (or `-h`) alone now
   prints the usage, the flags and the exit statuses on stdout and exits 0.
+- `fix(scan-core)`: parse `contractmetav0` key-value metadata with bounded section,
+  byte, and entry caps, and surface a readable `rssdkver` value as
+  `claimed_meta.sdk_version`. Malformed, oversized, flooded, or contradictory
+  metadata is reported as no claim. `RULESET_VERSION` is `2026.12.4`.
+
 - Code of conduct and changelog.
 - README and CONTRIBUTING: removed dead community links.
 - `feat(scan)`: composite GitHub Action in `action/`. It downloads the named
