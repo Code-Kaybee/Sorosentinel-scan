@@ -31,6 +31,9 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
   `claimed_meta.sdk_version`. Malformed, oversized, flooded, or contradictory
   metadata is reported as no claim. `RULESET_VERSION` is `2026.12.4`.
 
+- `feat(cli)`: `--pretty` prints the JSON or SARIF output indented by two spaces
+  for reading. The default stays compact on one line, and both parse to the same
+  value (#189).
 - Code of conduct and changelog.
 - README and CONTRIBUTING: removed dead community links.
 - `feat(scan)`: composite GitHub Action in `action/`. It downloads the named
