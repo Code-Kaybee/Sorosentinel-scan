@@ -439,9 +439,8 @@ fn a_malformed_spec_is_no_claim_rather_than_an_empty_one() {
 }
 
 #[test]
-fn two_spec_sections_cancel_out_as_env_meta_does() {
-    // Two sections can assert different signatures; picking one would be a
-    // guess.
+fn multiple_spec_sections_merge_in_module_order() {
+    // Sections describe one function list in module order; both are read.
     let mut address = Vec::new();
     plain(19, &mut address);
     let mut i128 = Vec::new();
@@ -450,7 +449,22 @@ fn two_spec_sections_cancel_out_as_env_meta_does() {
     let m = module(&[], &[], &[(SPEC, &conforming_token()), (SPEC, &deviating)]);
     let parsed = scan_core::parse::parse(&m).unwrap();
     assert_eq!(parsed.spec_bodies.len(), 2);
-    assert!(scan_core::spec::signatures(&parsed.spec_bodies).is_none());
+    let signatures = scan_core::spec::signatures(&parsed.spec_bodies).unwrap();
+    assert_eq!(signatures.len(), 11);
+    assert_eq!(signatures[10].name, "transfer");
+    assert_eq!(
+        signatures[10].inputs,
+        [
+            "Address".to_owned(),
+            "Address".to_owned(),
+            "I128".to_owned()
+        ]
+    );
+    assert_eq!(
+        scan_core::spec::signatures(&parsed.spec_bodies).unwrap(),
+        signatures,
+        "merge must be deterministic"
+    );
 }
 
 #[test]

@@ -22,6 +22,10 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
 - `test(scan-core)`: add `test_multiple_conflicting_envmeta_sections` covering
   conflicting `contractenvmetav0` sections in either order and with a third
   repeated section; the claim stays deterministic and reports no protocol.
+- `fix(scan-core)`: merge multiple `contractspecv0` custom sections in module
+  order instead of cancelling on more than one, with the shared byte, section,
+  entry, and string caps still applied across the combined sections.
+  `RULESET_VERSION` is `2026.12.6`.
 - `fix(scan-core)`: parse `contractmetav0` key-value metadata with bounded section,
   byte, and entry caps, and surface a readable `rssdkver` value as
   `claimed_meta.sdk_version`. Malformed, oversized, flooded, or contradictory
