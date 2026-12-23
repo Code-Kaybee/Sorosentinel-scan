@@ -142,8 +142,10 @@ for step in doc["runs"]["steps"]:
     if "uses" in step:
         continue
     assert "shell" in step and "run" in step, "run step without a shell"
+    assert not re.search(r"\$\{\{\s*inputs", step["run"]), "run must pass inputs via env:, not interpolate them"
 PY
   ok "action.yml parses with PyYAML; every uses: pinned by SHA with a tag comment"
+  ok "action.yml run steps pass inputs via env:, never interpolate expressions"
 elif command -v ruby >/dev/null 2>&1; then
   ruby -ryaml -e '
     doc = YAML.load_file(ARGV[0])
@@ -153,8 +155,13 @@ elif command -v ruby >/dev/null 2>&1; then
       sha = step["uses"].split("@").last.to_s
       raise "unpinned action: #{step["uses"]}" unless sha =~ /\A[0-9a-f]{40}\z/
     end
+    doc["runs"]["steps"].each do |step|
+      next unless step["run"]
+      raise "run interpolates inputs: #{step["run"]}" if step["run"] =~ /\$\{\{\s*inputs/
+    end
   ' "$ACTION_DIR/action.yml" || fail "action.yml failed Ruby/YAML validation"
   ok "action.yml parses with Ruby YAML; every uses: pinned by SHA"
+  ok "action.yml run steps pass inputs via env:, never interpolate expressions"
 else
   fail "no YAML parser available (install python3+PyYAML or ruby) to validate action.yml"
 fi

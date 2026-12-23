@@ -279,6 +279,15 @@ fn help_documents_the_flags_and_exit_statuses() {
     }
 }
 
+#[test]
+fn test_cli_directory_path_error() {
+    let dir = scratch_dir();
+    let (code, stdout, stderr) = run(&[dir.to_str().expect("utf-8 path")], None);
+    assert_ne!(code, 0);
+    assert_eq!(stdout, "");
+    assert_eq!(stderr.trim(), r#"{"error":"unreadable_input"}"#);
+}
+
 /// Idempotent so a second run inside the same process does not trip over the
 /// link the first one left behind.
 fn symlink(target: &std::path::Path, link: &std::path::Path) {
