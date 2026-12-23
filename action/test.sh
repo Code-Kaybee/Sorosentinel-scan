@@ -397,4 +397,39 @@ set -e
 [ ! -f "$TMP/empty.sarif" ] || fail "T10 wrote a SARIF log for a stray report"
 ok "T10 empty results dir: exits 2 with an explanation, no SARIF; a stray report without .path counts as empty"
 
+# ------------------------------------------------------- T11 glob edge cases
+WS="$(new_workspace glob)"
+mkdir -p "$WS/target/a/b"
+printf 'module' > "$WS/target/a/b/c.wasm"
+printf 'module' > "$WS/target/top.wasm"
+printf 'module' > "$WS/target/a/file with spaces.wasm"
+printf 'not wasm' > "$WS/target/a/nonmatch.txt"
+node "$ACTION_DIR/glob.mjs" --root "$WS" --patterns 'target/**/*.wasm' \
+  > "$TMP/t9.out" 2> "$TMP/t9.err" || fail "T11 nested glob failed: $(cat "$TMP/t9.err")"
+[ -z "$(cat "$TMP/t9.err")" ] || fail "T11 nested glob wrote to stderr"
+cat > "$TMP/t9.expected" <<'EOF'
+target/a/b/c.wasm
+target/a/file with spaces.wasm
+target/top.wasm
+EOF
+if ! diff -u "$TMP/t9.expected" "$TMP/t9.out" >/dev/null; then
+  fail "T11 nested glob output mismatch: $(cat "$TMP/t9.out")"
+fi
+ok "T11 glob: nested **/*.wasm matches sorted paths, including spaces"
+
+# Empty directory: no matches, successful exit, empty stdout.
+EMPTY="$(new_workspace globempty)"
+node "$ACTION_DIR/glob.mjs" --root "$EMPTY" --patterns 'target/**/*.wasm' \
+  > "$TMP/t9empty.out" 2> "$TMP/t9empty.err" || fail "T11 empty glob failed: $(cat "$TMP/t9empty.err")"
+[ ! -s "$TMP/t9empty.out" ] || fail "T11 empty directory produced matches"
+[ -z "$(cat "$TMP/t9empty.err")" ] || fail "T11 empty directory wrote to stderr"
+ok "T11 glob: empty directory returns no matches"
+
+# Non-matching glob: no matches, successful exit, empty stdout.
+node "$ACTION_DIR/glob.mjs" --root "$WS" --patterns 'target/**/*.rs' \
+  > "$TMP/t9nomatch.out" 2> "$TMP/t9nomatch.err" || fail "T11 non-match glob failed: $(cat "$TMP/t9nomatch.err")"
+[ ! -s "$TMP/t9nomatch.out" ] || fail "T11 non-matching glob produced matches"
+[ -z "$(cat "$TMP/t9nomatch.err")" ] || fail "T11 non-matching glob wrote to stderr"
+ok "T11 glob: non-matching glob returns no matches"
+
 printf '\nall %d action checks passed\n' "$PASS"
